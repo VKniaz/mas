@@ -204,16 +204,13 @@ export function canFetchFragmentUsage() {
 }
 
 /**
- * Fetches usage for one fragment.
- * @param {string} fragmentId fragment id
- * @param {{ signal?: AbortSignal, fetchImpl?: typeof fetch, ioBaseUrl?: string, token?: string }} [options]
- * @returns {Promise<{ available: boolean, updatedAt?: string|null, pages?: Array }>}
+ * POSTs to the fragment-usage action. Every failure resolves to null.
+ * @param {Object} body request body
+ * @param {{ signal?: AbortSignal, fetchImpl?: typeof fetch, ioBaseUrl?: string, token?: string }} options
+ * @returns {Promise<Object|null>} the response payload
  */
-export async function fetchFragmentUsage(fragmentId, options = {}) {
-    const { signal, fetchImpl = fetch, ioBaseUrl = resolveIoBaseUrl(), token = resolveToken() } = options;
-
-    if (!fragmentId || !ioBaseUrl || !token) return { available: false };
-
+async function postUsageRequest(body, { signal, fetchImpl = fetch, ioBaseUrl = resolveIoBaseUrl(), token = resolveToken() }) {
+    if (!ioBaseUrl || !token) return null;
     try {
         const response = await fetchImpl(`${ioBaseUrl}/fragment-usage`, {
             method: 'POST',
@@ -222,14 +219,39 @@ export async function fetchFragmentUsage(fragmentId, options = {}) {
                 Authorization: `Bearer ${token}`,
                 'x-gw-ims-org-id': IMS_ORG_ID,
             },
-            body: JSON.stringify({ fragmentId }),
+            body: JSON.stringify(body),
             signal,
         });
-
-        if (!response.ok) return { available: false };
-
-        return parseUsageResponse(await response.json());
+        if (!response.ok) return null;
+        return await response.json();
     } catch {
-        return { available: false };
+        return null;
     }
+}
+
+/**
+ * Fetches usage for one fragment.
+ * @param {string} fragmentId fragment id
+ * @param {{ signal?: AbortSignal, fetchImpl?: typeof fetch, ioBaseUrl?: string, token?: string }} [options]
+ * @returns {Promise<{ available: boolean, updatedAt?: string|null, pages?: Array }>}
+ */
+export async function fetchFragmentUsage(fragmentId, options = {}) {
+    if (!fragmentId) return { available: false };
+    return parseUsageResponse(await postUsageRequest({ fragmentId }, options));
+}
+
+/**
+ * Fetches usage for several fragments in one request.
+ * @param {Array<string>} fragmentIds fragment ids, at most 100
+ * @param {{ signal?: AbortSignal, fetchImpl?: typeof fetch, ioBaseUrl?: string, token?: string }} [options]
+ * @returns {Promise<{ available: boolean, items?: Object<string, { updatedAt: string|null, pages: Array }> }>}
+ */
+export async function fetchFragmentsUsage(fragmentIds, options = {}) {
+    if (!fragmentIds.length) return { available: false };
+    const payload = await postUsageRequest({ fragmentIds }, options);
+    if (payload?.available !== true || !payload.items) return { available: false };
+    const items = Object.fromEntries(
+        fragmentIds.map((fragmentId) => [fragmentId, parseUsageResponse({ available: true, ...payload.items[fragmentId] })]),
+    );
+    return { available: true, items };
 }

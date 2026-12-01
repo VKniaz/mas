@@ -21,6 +21,7 @@ import {
     isExcludedReference,
     isSelfLocaleVariationPath,
 } from './references-repository.js';
+import { canFetchFragmentUsage, fetchFragmentsUsage } from './usage-repository.js';
 
 export const DELETE_IMPACT_TIMEOUT_MS = 10_000;
 
@@ -121,7 +122,7 @@ async function resolveMissingReferrers(aem, parentReferences, knownPaths, fragme
  */
 async function lookUpFragment(aem, fragment, ignoredPaths, deadline) {
     const [byId, byPath] = await Promise.allSettled([
-        getReferencingItems(aem, fragment, { request: deadline }),
+        deadline((controller) => getReferencingItems(aem, fragment, { signal: controller.signal })),
         deadline((controller) => aem.sites.cf.fragments.getReferencedBy(fragment.path, controller)),
     ]);
     const found = byId.status === 'fulfilled' ? byId.value : [];
@@ -137,20 +138,77 @@ async function lookUpFragment(aem, fragment, ignoredPaths, deadline) {
  * Looks up a variation deleted with the fragment, resolving its id by path when the fragment's
  * references do not carry it.
  *
- * @returns {Promise<{ items: Array<Object>, error?: Error }>}
+ * @returns {Promise<{ id?: string, items: Array<Object>, error?: Error }>}
  */
 async function lookUpVariation(aem, path, knownId, deadline) {
+    let id = knownId;
     try {
-        const id =
-            knownId ??
-            (
-                await deadline((controller) =>
-                    aem.sites.cf.fragments.getByPath(path, { references: 'none', signal: controller.signal }),
-                )
-            ).id;
-        return { items: await getReferencingItems(aem, { id, path }, { request: deadline }) };
+        id ??= (
+            await deadline((controller) =>
+                aem.sites.cf.fragments.getByPath(path, { references: 'none', signal: controller.signal }),
+            )
+        ).id;
+        return {
+            id,
+            items: await deadline((controller) => getReferencingItems(aem, { id, path }, { signal: controller.signal })),
+        };
     } catch (error) {
-        return { items: [], error };
+        return { id, items: [], error };
+    }
+}
+
+/**
+ * Merges the pages that requested any of the targets into one list, busiest first. A page requested
+ * through several targets is listed once with its requests summed, and `via` names the variations it
+ * requested (none when it requested the fragment itself). It keeps the region of the target that
+ * sent it the most requests.
+ *
+ * @param {Array<{ path: string|null, usage: { updatedAt: string|null, pages: Array<Object> } }>} targets
+ * @returns {{ updatedAt: string|null, pages: Array<Object> }}
+ */
+export function mergeUsagePages(targets) {
+    const pages = new Map();
+    let updatedAt = null;
+    for (const { path, usage } of targets) {
+        if (usage.updatedAt && (!updatedAt || usage.updatedAt > updatedAt)) updatedAt = usage.updatedAt;
+        for (const page of usage.pages) {
+            const key = `${page.url}#${page.locale}`;
+            const merged = pages.get(key);
+            if (!merged) {
+                pages.set(key, { ...page, direct: !path, via: new Set(path ? [path] : []), busiest: page.requests });
+                continue;
+            }
+            merged.requests += page.requests;
+            if (path) merged.via.add(path);
+            else merged.direct = true;
+            if (page.requests > merged.busiest) Object.assign(merged, { region: page.region, busiest: page.requests });
+        }
+    }
+    return {
+        updatedAt,
+        pages: Array.from(pages.values(), ({ direct, via, busiest, ...page }) => ({
+            ...page,
+            via: direct ? [] : [...via],
+        })).sort((a, b) => b.requests - a.requests || a.url.localeCompare(b.url) || a.locale.localeCompare(b.locale)),
+    };
+}
+
+/**
+ * Lists the live pages that requested the fragment or a variation deleted with it, in one request.
+ *
+ * @returns {Promise<{ available: boolean, updatedAt?: string|null, pages?: Array<Object> }|null>} null when skipped
+ */
+async function findLivePages(fetchUsage, idsByTarget, deadline, signal) {
+    if (!fetchUsage) return null;
+    try {
+        const response = await deadline((controller) => fetchUsage([...idsByTarget.keys()], { signal: controller.signal }));
+        if (!response.available) return { available: false };
+        const targets = Array.from(idsByTarget, ([id, path]) => ({ path, usage: response.items[id] }));
+        return { available: true, ...mergeUsagePages(targets) };
+    } catch (error) {
+        if (signal.aborted) return null;
+        console.error('Delete impact: live page lookup failed:', error);
+        return { available: false };
     }
 }
 
@@ -199,7 +257,11 @@ async function findPromotionProjects(repository, fragment, variationsToDelete, d
  * when it references the fragment itself). Promotion projects, which `referencedBy` never returns,
  * are matched by the fragment's promotion tag and by the folder of each promo variation deleted with it.
  *
- * Every request, and every page of a paginated one, is aborted after `timeoutMs`. A target whose lookup fails is listed in
+ * Once every target is checked, one batched `fragment-usage` request lists the live pages that
+ * requested the fragment or any variation with a known id (`usage`, see `mergeUsagePages`). It is
+ * skipped, leaving `usage` null, when Studio has no IO backend.
+ *
+ * Every request is aborted after `timeoutMs`. A target whose lookup fails is listed in
  * `failedTargets` instead of failing the whole load, so the result is always usable. Once
  * `abortController` aborts, the remaining targets are skipped and none is reported as failed.
  *
@@ -211,13 +273,20 @@ async function findPromotionProjects(repository, fragment, variationsToDelete, d
  * @param {string} [options.parentPath] parent of a variation being deleted; its link is removed, not the parent
  * @param {(progress: { checked: number, total: number }) => void} [options.onProgress]
  * @param {number} [options.timeoutMs]
- * @returns {Promise<{ buckets: Array<Object>, checked: number, total: number, failedTargets: string[], promotionLookupFailed: boolean }>}
+ * @param {typeof fetchFragmentsUsage|null} [options.fetchUsage] live page lookup; null skips it
+ * @returns {Promise<{ buckets: Array<Object>, usage: Object|null, checked: number, total: number, failedTargets: string[], promotionLookupFailed: boolean }>}
  */
 export async function loadDeleteImpact(
     repository,
     fragment,
     variationsToDelete,
-    { abortController, parentPath, onProgress, timeoutMs = DELETE_IMPACT_TIMEOUT_MS },
+    {
+        abortController,
+        parentPath,
+        onProgress,
+        timeoutMs = DELETE_IMPACT_TIMEOUT_MS,
+        fetchUsage = canFetchFragmentUsage() ? fetchFragmentsUsage : null,
+    },
 ) {
     const { aem } = repository;
     const { signal } = abortController;
@@ -226,6 +295,7 @@ export async function loadDeleteImpact(
     const ignoredPaths = new Set([fragment.path, ...variationsToDelete, parentPath].filter(Boolean));
     const idsByPath = new Map((fragment.references ?? []).map((reference) => [reference.path, reference.id]));
     const referrers = new Map();
+    const usageTargets = new Map([[fragment.id, null]]);
     const failedTargets = new Set();
     const total = variationsToDelete.length + 1;
     let checked = 0;
@@ -248,10 +318,11 @@ export async function loadDeleteImpact(
         [null, ...variationsToDelete],
         async (path) => {
             if (signal.aborted) return;
-            const { items, error } = path
+            const { id, items, error } = path
                 ? await lookUpVariation(aem, path, idsByPath.get(path), deadline)
                 : await lookUpFragment(aem, fragment, ignoredPaths, deadline);
             if (signal.aborted) return;
+            if (path && id) usageTargets.set(id, path);
             addReferrers(items, path);
             if (error) {
                 const target = path ?? fragment.path;
@@ -263,12 +334,13 @@ export async function loadDeleteImpact(
         },
         VARIATIONS_CONCURRENCY_LIMIT,
     );
-    const promotion = await promotionLookup;
+    const [promotion, usage] = await Promise.all([promotionLookup, findLivePages(fetchUsage, usageTargets, deadline, signal)]);
     for (const { item, via } of promotion.referrers) addReferrers([item], via);
 
     const items = Array.from(referrers.values(), ({ item, direct, via }) => ({ ...item, via: direct ? [] : [...via] }));
     return {
         buckets: bucketReferences(items, fragmentTokens, fragment.locale ?? fragmentTokens.parsedLocale),
+        usage,
         checked,
         total,
         failedTargets: [...failedTargets],

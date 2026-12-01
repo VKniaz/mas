@@ -4,6 +4,7 @@ import {
     DOMINANT_REGION_SHARE,
     GLOBAL_REGION,
     fetchFragmentUsage,
+    fetchFragmentsUsage,
     formatCountries,
     groupPagesByRegion,
     parseUsageResponse,
@@ -323,6 +324,43 @@ describe('usage-repository', () => {
             await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl, signal });
 
             expect(fetchImpl.firstCall.args[1].signal).to.equal(signal);
+        });
+    });
+
+    describe('fetchFragmentsUsage', () => {
+        const options = { ioBaseUrl: 'https://io.example', token: 'ims-token' };
+        const OTHER_ID = '2be045ca-0449-4331-86a1-f1d547810a3c';
+
+        it('posts every id in one request and normalises each item', async () => {
+            const { pages, updatedAt } = payload();
+            const fetchImpl = sinon
+                .stub()
+                .resolves(jsonResponse({ available: true, items: { [FRAGMENT_ID]: { updatedAt, pages } } }));
+
+            const result = await fetchFragmentsUsage([FRAGMENT_ID, OTHER_ID], { ...options, fetchImpl });
+
+            expect(fetchImpl.callCount).to.equal(1);
+            expect(JSON.parse(fetchImpl.firstCall.args[1].body)).to.deep.equal({ fragmentIds: [FRAGMENT_ID, OTHER_ID] });
+            expect(result.available).to.equal(true);
+            expect(result.items[FRAGMENT_ID]).to.deep.equal(parseUsageResponse(payload()));
+            expect(result.items[OTHER_ID]).to.deep.equal({ available: true, updatedAt: null, pages: [] });
+        });
+
+        it('returns unavailable without ids, without sending a request', async () => {
+            const fetchImpl = sinon.stub();
+
+            const result = await fetchFragmentsUsage([], { ...options, fetchImpl });
+
+            expect(result.available).to.equal(false);
+            expect(fetchImpl.called).to.equal(false);
+        });
+
+        it('degrades rather than throwing when the action errors', async () => {
+            const fetchImpl = sinon.stub().resolves(jsonResponse('nope', false));
+
+            const result = await fetchFragmentsUsage([FRAGMENT_ID], { ...options, fetchImpl });
+
+            expect(result.available).to.equal(false);
         });
     });
 });

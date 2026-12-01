@@ -23,7 +23,21 @@ export const REFERENCED_BY_PAGE_LIMIT = 50;
  */
 export const REFERENCED_BY_MAX_PAGES = 20;
 
+/**
+ * How long a fragment's `referencedBy` lookup is reused across the details panel, the delete
+ * dialog and its prefetch. Saves and deletes clear it sooner, since they can change any referrer.
+ */
+export const REFERENCES_CACHE_TTL_MS = 60_000;
+
 const MAS_CONTENT_ROOT = '/content/dam/mas';
+
+/** Fragment id -> { promise, controller, waiting, settled, expiresAt }. */
+const referencingItemsCache = new Map();
+
+/** Forgets every cached lookup; in-flight ones still settle for the callers already waiting. */
+export function clearReferencesCache() {
+    referencingItemsCache.clear();
+}
 
 /**
  * Parses a fragment path into its surface / locale / collection-relative segments in a single
@@ -280,29 +294,20 @@ export function bucketReferences(items, openFragmentTokens, openLocale, promotio
  * single-request client. Incomplete traversal throws so callers cannot display partial counts
  * as authoritative when the page bound is reached or the server repeats a cursor.
  *
- * `request` runs each page request with the controller it is given, so a caller can bound every
- * page with its own deadline; by default every page uses `abortController`.
- *
  * @param {import('../aem/aem.js').AEM} aem
  * @param {string} fragmentId
- * @param {{ abortController?: AbortController, request?: (send: (controller?: AbortController) => Promise<Object>) => Promise<Object> }} [options]
+ * @param {{ abortController?: AbortController }} [options]
  * @returns {Promise<Array<Object>>}
  */
-export async function fetchAllReferencingItems(
-    aem,
-    fragmentId,
-    { abortController, request = (send) => send(abortController) } = {},
-) {
+export async function fetchAllReferencingItems(aem, fragmentId, { abortController } = {}) {
     const items = [];
     let cursor;
     for (let pageIndex = 0; pageIndex < REFERENCED_BY_MAX_PAGES; pageIndex += 1) {
-        const page = await request((controller) =>
-            aem.sites.cf.fragments.getReferencedByFragmentId(fragmentId, {
-                cursor,
-                limit: REFERENCED_BY_PAGE_LIMIT,
-                abortController: controller,
-            }),
-        );
+        const page = await aem.sites.cf.fragments.getReferencedByFragmentId(fragmentId, {
+            cursor,
+            limit: REFERENCED_BY_PAGE_LIMIT,
+            abortController,
+        });
         items.push(...page.items);
         if (!page.cursor) return items;
         if (page.cursor === cursor) throw new Error('Reference lookup incomplete: repeated cursor');
@@ -346,18 +351,64 @@ export function getFragmentTokens(fragment) {
 }
 
 /**
+ * The shared lookup for one fragment: a live cached one, or a new one. A new lookup runs on its own
+ * controller, so one caller giving up does not fail the others waiting on it.
+ */
+function getReferencingItemsLookup(aem, fragment) {
+    const cached = referencingItemsCache.get(fragment.id);
+    if (cached && cached.expiresAt > Date.now()) return cached;
+    const fragmentTokens = getFragmentTokens(fragment);
+    const lookup = {
+        controller: new AbortController(),
+        waiting: 0,
+        settled: false,
+        expiresAt: Date.now() + REFERENCES_CACHE_TTL_MS,
+    };
+    lookup.promise = fetchAllReferencingItems(aem, fragment.id, { abortController: lookup.controller })
+        .then((items) => items.filter((item) => !isExcludedReference(item, fragmentTokens)))
+        .finally(() => {
+            lookup.settled = true;
+        });
+    lookup.promise.catch(() => {
+        if (referencingItemsCache.get(fragment.id) === lookup) referencingItemsCache.delete(fragment.id);
+    });
+    referencingItemsCache.set(fragment.id, lookup);
+    return lookup;
+}
+
+/**
  * Fetches every page of the GET-by-id `referencedBy` endpoint for one fragment and drops the false
  * positives (self-locale variations, cross-surface clones).
  *
+ * The lookup is shared by fragment id for `REFERENCES_CACHE_TTL_MS`, so the details panel, the
+ * delete dialog and its prefetch request it once. `signal` only stops this caller waiting; the
+ * request itself is aborted once every caller waiting on it has stopped. A failed lookup is not
+ * kept, so the next caller retries.
+ *
  * @param {import('../aem/aem.js').AEM} aem
  * @param {{ id: string, path: string }} fragment
- * @param {{ abortController?: AbortController, request?: Function }} [options] see `fetchAllReferencingItems`
+ * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<Array<Object>>}
  */
-export async function getReferencingItems(aem, fragment, options) {
-    const fragmentTokens = getFragmentTokens(fragment);
-    const items = await fetchAllReferencingItems(aem, fragment.id, options);
-    return items.filter((item) => !isExcludedReference(item, fragmentTokens));
+export async function getReferencingItems(aem, fragment, { signal } = {}) {
+    signal?.throwIfAborted();
+    const lookup = getReferencingItemsLookup(aem, fragment);
+    lookup.waiting += 1;
+    let stopWaiting;
+    const stopped = new Promise((resolve, reject) => {
+        stopWaiting = () => reject(signal.reason);
+        signal?.addEventListener('abort', stopWaiting, { once: true });
+    });
+    try {
+        return await Promise.race([lookup.promise, stopped]);
+    } finally {
+        signal?.removeEventListener('abort', stopWaiting);
+        lookup.waiting -= 1;
+        if (!lookup.waiting && !lookup.settled) {
+            lookup.controller.abort(signal?.reason);
+            if (referencingItemsCache.get(fragment.id) === lookup) referencingItemsCache.delete(fragment.id);
+        }
+    }
 }
 
 /**
@@ -374,7 +425,7 @@ export async function getReferencingItems(aem, fragment, options) {
  */
 export async function getReferencingFragments(aem, fragment, { abortController, loadPromotionProjects } = {}) {
     const openFragmentTokens = getFragmentTokens(fragment);
-    const kept = await getReferencingItems(aem, fragment, { abortController });
+    const kept = await getReferencingItems(aem, fragment, { signal: abortController?.signal });
     const promotion = await findPromotionProjectForVariation(fragment, loadPromotionProjects);
     return {
         buckets: bucketReferences(

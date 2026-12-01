@@ -15,10 +15,12 @@ import {
     ARTIFACT_TYPE_KEYS,
     REFERENCED_BY_MAX_PAGES,
     REFERENCED_BY_PAGE_LIMIT,
+    REFERENCES_CACHE_TTL_MS,
     REFERENCE_TYPES,
     bucketReferences,
     chooseRepresentative,
     classifyReference,
+    clearReferencesCache,
     fetchAllReferencingItems,
     findPromotionProjectForVariation,
     getFragmentTokens,
@@ -40,6 +42,7 @@ describe('references-repository', () => {
 
     beforeEach(() => {
         sandbox = sinon.createSandbox();
+        clearReferencesCache();
     });
 
     afterEach(() => {
@@ -454,15 +457,110 @@ describe('references-repository', () => {
             expect(items).to.deep.equal([kept]);
         });
 
-        it('fetches by fragment id and passes the abort controller through', async () => {
+        it('fetches by fragment id with an abort controller of its own', async () => {
             const aem = aemResolving([]);
-            const abortController = { signal: {} };
 
-            await getReferencingItems(aem, { id: 'card-id', path: '/content/dam/mas/acom/en_US/my-card' }, { abortController });
+            await getReferencingItems(aem, { id: 'card-id', path: '/content/dam/mas/acom/en_US/my-card' });
 
             const [fragmentId, options] = aem.sites.cf.fragments.getReferencedByFragmentId.firstCall.args;
             expect(fragmentId).to.equal('card-id');
-            expect(options.abortController).to.equal(abortController);
+            expect(options.abortController).to.be.instanceOf(AbortController);
+        });
+
+        describe('shared lookup', () => {
+            const card = { id: 'card-id', path: '/content/dam/mas/acom/en_US/my-card' };
+            const kept = collection('/content/dam/mas/acom/en_US/my-collection');
+            const aemPending = () => {
+                let resolve;
+                const getReferencedByFragmentId = sandbox.stub().callsFake(
+                    (id, { abortController }) =>
+                        new Promise((res, reject) => {
+                            resolve = res;
+                            abortController.signal.addEventListener('abort', () => reject(abortController.signal.reason));
+                        }),
+                );
+                return {
+                    aem: { sites: { cf: { fragments: { getReferencedByFragmentId } } } },
+                    getReferencedByFragmentId,
+                    resolve: (items) => resolve({ items }),
+                };
+            };
+
+            it('sends one request for concurrent and later callers', async () => {
+                const { aem, getReferencedByFragmentId, resolve } = aemPending();
+
+                const first = getReferencingItems(aem, card);
+                const second = getReferencingItems(aem, card);
+                resolve([kept]);
+                const results = await Promise.all([first, second, getReferencingItems(aem, card)]);
+
+                expect(getReferencedByFragmentId.callCount).to.equal(1);
+                expect(results).to.deep.equal([[kept], [kept], [kept]]);
+            });
+
+            it('keeps the request going for the others when one caller aborts', async () => {
+                const { aem, getReferencedByFragmentId, resolve } = aemPending();
+                const abortController = new AbortController();
+
+                const aborted = getReferencingItems(aem, card, { signal: abortController.signal }).catch((error) => error);
+                const waiting = getReferencingItems(aem, card);
+                abortController.abort(new Error('closed'));
+                resolve([kept]);
+
+                expect((await aborted).message).to.equal('closed');
+                expect(await waiting).to.deep.equal([kept]);
+                expect(getReferencedByFragmentId.firstCall.args[1].abortController.signal.aborted).to.equal(false);
+            });
+
+            it('aborts the request once every caller has aborted, and retries on the next call', async () => {
+                const { aem, getReferencedByFragmentId } = aemPending();
+                const abortController = new AbortController();
+
+                const aborted = getReferencingItems(aem, card, { signal: abortController.signal }).catch((error) => error);
+                abortController.abort(new Error('closed'));
+                await aborted;
+                getReferencingItems(aem, card);
+
+                expect(getReferencedByFragmentId.firstCall.args[1].abortController.signal.aborted).to.equal(true);
+                expect(getReferencedByFragmentId.callCount).to.equal(2);
+            });
+
+            it('rejects at once for an already aborted signal, without a request', async () => {
+                const { aem, getReferencedByFragmentId } = aemPending();
+                const abortController = new AbortController();
+                abortController.abort(new Error('closed'));
+
+                const error = await getReferencingItems(aem, card, { signal: abortController.signal }).catch((e) => e);
+
+                expect(error.message).to.equal('closed');
+                expect(getReferencedByFragmentId.called).to.equal(false);
+            });
+
+            it('retries after a failed lookup', async () => {
+                const getReferencedByFragmentId = sandbox.stub();
+                getReferencedByFragmentId.onFirstCall().rejects(new Error('503'));
+                getReferencedByFragmentId.onSecondCall().resolves({ items: [kept] });
+                const aem = { sites: { cf: { fragments: { getReferencedByFragmentId } } } };
+
+                const error = await getReferencingItems(aem, card).catch((e) => e);
+
+                expect(error.message).to.equal('503');
+                expect(await getReferencingItems(aem, card)).to.deep.equal([kept]);
+            });
+
+            it('looks up again after clearReferencesCache or once the TTL has passed', async () => {
+                const clock = sandbox.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+                const aem = aemResolving([kept]);
+                const { getReferencedByFragmentId } = aem.sites.cf.fragments;
+
+                await getReferencingItems(aem, card);
+                clearReferencesCache();
+                await getReferencingItems(aem, card);
+                clock.tick(REFERENCES_CACHE_TTL_MS + 1);
+                await getReferencingItems(aem, card);
+
+                expect(getReferencedByFragmentId.callCount).to.equal(3);
+            });
         });
 
         it('skips the surface-based exclusions when the open fragment path is unparseable', async () => {

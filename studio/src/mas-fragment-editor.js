@@ -20,6 +20,7 @@ import router from './router.js';
 import './references/mas-related-artifacts.js';
 import './references/mas-related-pages.js';
 import { canFetchFragmentUsage } from './references/usage-repository.js';
+import { clearReferencesCache, REFERENCES_CACHE_TTL_MS } from './references/references-repository.js';
 import { migrateLegacyVariant, normalizeVariantName, VARIANTS } from './editors/variant-picker.js';
 import { isGeoTag, getPromoVariationPersonalizationTagLabels } from './editors/variation-utils.js';
 import {
@@ -722,7 +723,7 @@ export default class MasFragmentEditor extends LitElement {
     #translatedLocalesRequest = null;
     #pendingVariationParents = new Map();
     #pendingPromoRefresh = null;
-    #deleteImpactAbortController = null;
+    #deleteImpactLoad = null;
     #countdownNoticeTimer;
     #promotionGeoOptionsLoader = createKeyedAsyncLoader();
     #disabledPromoGeoOptionsLoader = createKeyedAsyncLoader();
@@ -1675,6 +1676,21 @@ export default class MasFragmentEditor extends LitElement {
         return canManagePromotions() || !this.isPromoVariationFragment();
     }
 
+    /**
+     * Paths of the variations deleted with the open fragment: its locale and grouped variations and
+     * its promo variations, once the pending promo variation probe has settled. A variation deletes
+     * only its own promo variations; a grouped variation also lists its own.
+     * @param {boolean} isVariation
+     * @returns {Promise<string[]>} rejects when the promo variation probe failed
+     */
+    async #resolveVariationsToDelete(isVariation) {
+        if (isVariation && !Fragment.isGroupedVariationPath(this.fragment.path)) return [];
+        if (this.#pendingPromoRefresh?.fragmentId === this.fragment.id) await this.#pendingPromoRefresh.promise;
+        const promoVariationPaths = this.fragment.listPromoVariations().map((variation) => variation.path);
+        const fieldVariations = isVariation ? [] : this.fragment.getVariations();
+        return [...new Set([...fieldVariations, ...promoVariationPaths])];
+    }
+
     async deleteFragment() {
         this.variationsToDelete = [];
         if (!this.canDeleteFragment) {
@@ -1682,45 +1698,80 @@ export default class MasFragmentEditor extends LitElement {
             return;
         }
         const isVariation = this.editorContextStore.isVariation(this.fragment.id);
-        if (!isVariation || Fragment.isGroupedVariationPath(this.fragment.path)) {
-            if (this.#pendingPromoRefresh?.fragmentId === this.fragment.id) {
-                try {
-                    await this.#pendingPromoRefresh.promise;
-                } catch (error) {
-                    console.error('Failed to probe promo variations:', error);
-                    showToast('Failed to check for promo variations. Please try again.', 'negative');
-                    return;
-                }
-            }
-            const promoVariationPaths = this.fragment.listPromoVariations().map((variation) => variation.path);
-            const fieldVariations = isVariation ? [] : this.fragment.getVariations();
-            this.variationsToDelete = [...new Set([...fieldVariations, ...promoVariationPaths])];
-        } else {
-            this.variationsToDelete = [];
+        try {
+            this.variationsToDelete = await this.#resolveVariationsToDelete(isVariation);
+        } catch (error) {
+            console.error('Failed to probe promo variations:', error);
+            showToast('Failed to check for promo variations. Please try again.', 'negative');
+            return;
         }
         if (!this.canDeleteFragment) {
             showToast('You do not have permission to delete promo variations.', 'negative');
             return;
         }
-        this.deleteImpactLoad = this.#loadDeleteImpact(isVariation);
+        const load = this.#startDeleteImpactLoad(isVariation, this.variationsToDelete);
+        this.deleteImpactLoad = load.promise;
         this.showDeleteDialog = true;
+        this.deleteImpact = load.impact;
+        this.deleteImpactLoading = load.loading;
+    }
+
+    /**
+     * Starts checking what deleting the open fragment affects before the author clicks Delete, so
+     * the dialog opens with results. Called on hover or focus of Delete; the dialog reuses the load.
+     */
+    async prefetchDeleteImpact() {
+        if (!this.fragment || this.showDeleteDialog || !this.canDeleteFragment) return;
+        const fragment = this.fragment;
+        const isVariation = this.editorContextStore.isVariation(fragment.id);
+        const variationsToDelete = await this.#resolveVariationsToDelete(isVariation).catch(() => null);
+        if (!variationsToDelete || this.showDeleteDialog || this.fragment !== fragment) return;
+        this.#startDeleteImpactLoad(isVariation, variationsToDelete);
+    }
+
+    /**
+     * The load for the open fragment and these variations: the running or recent one when it
+     * matches, so a prefetch is reused, otherwise a new one that supersedes it.
+     * @param {boolean} isVariation
+     * @param {string[]} variationsToDelete
+     */
+    #startDeleteImpactLoad(isVariation, variationsToDelete) {
+        const key = [this.fragment.id, isVariation, ...variationsToDelete].join('|');
+        const current = this.#deleteImpactLoad;
+        if (current?.key === key && Date.now() - current.startedAt < REFERENCES_CACHE_TTL_MS) return current;
+        current?.abortController.abort();
+        const load = {
+            key,
+            startedAt: Date.now(),
+            abortController: new AbortController(),
+            impact: { checked: 0, total: variationsToDelete.length + 1 },
+            loading: true,
+        };
+        this.#deleteImpactLoad = load;
+        load.promise = this.#loadDeleteImpact(load, isVariation, variationsToDelete);
+        return load;
+    }
+
+    /** Records a load's progress, and shows it while it is the one the open dialog belongs to. */
+    #updateDeleteImpact(load, changes) {
+        Object.assign(load, changes);
+        if (this.#deleteImpactLoad !== load || !this.showDeleteDialog) return;
+        this.deleteImpact = load.impact;
+        this.deleteImpactLoading = load.loading;
     }
 
     /**
      * Loads what deleting the open fragment takes with it, for the delete dialog. A newer load or a
      * reset supersedes it, so a stale result never reaches the dialog.
+     * @param {Object} load
      * @param {boolean} isVariation
+     * @param {string[]} variationsToDelete
      */
-    async #loadDeleteImpact(isVariation) {
-        this.#deleteImpactAbortController?.abort();
-        const abortController = new AbortController();
-        this.#deleteImpactAbortController = abortController;
+    async #loadDeleteImpact(load, isVariation, variationsToDelete) {
+        const { abortController } = load;
         const fragment = this.fragment;
-        const isCurrent = () => this.#deleteImpactAbortController === abortController && this.fragment?.id === fragment.id;
-        const variationsToDelete = this.variationsToDelete;
+        const isCurrent = () => this.#deleteImpactLoad === load && this.fragment?.id === fragment.id;
         const total = variationsToDelete.length + 1;
-        this.deleteImpact = { checked: 0, total };
-        this.deleteImpactLoading = true;
         try {
             const parentFetch = isVariation
                 ? this.editorContextStore.getLocaleDefaultFragmentAsync().then(
@@ -1742,22 +1793,25 @@ export default class MasFragmentEditor extends LitElement {
                 abortController,
                 parentPath: parent?.path,
                 onProgress: (progress) => {
-                    if (isCurrent()) this.deleteImpact = { ...this.deleteImpact, ...progress };
+                    if (isCurrent()) this.#updateDeleteImpact(load, { impact: { ...load.impact, ...progress } });
                 },
             });
-            if (isCurrent()) this.deleteImpact = { ...impact, parentLookupFailed: Boolean(parentError) };
+            if (isCurrent())
+                this.#updateDeleteImpact(load, { impact: { ...impact, parentLookupFailed: Boolean(parentError) } });
         } catch (error) {
             if (!isCurrent()) return;
             console.error('Failed to check what the delete affects:', error);
-            this.deleteImpact = { buckets: [], checked: 0, total, failedTargets: [fragment.path, ...variationsToDelete] };
+            this.#updateDeleteImpact(load, {
+                impact: { buckets: [], checked: 0, total, failedTargets: [fragment.path, ...variationsToDelete] },
+            });
         } finally {
-            if (isCurrent()) this.deleteImpactLoading = false;
+            if (isCurrent()) this.#updateDeleteImpact(load, { loading: false });
         }
     }
 
     #resetDeleteImpact() {
-        this.#deleteImpactAbortController?.abort();
-        this.#deleteImpactAbortController = null;
+        this.#deleteImpactLoad?.abortController.abort();
+        this.#deleteImpactLoad = null;
         this.deleteImpact = null;
         this.deleteImpactLoading = false;
     }
@@ -1811,6 +1865,7 @@ export default class MasFragmentEditor extends LitElement {
         } finally {
             this.showDeleteDialog = false;
             this.#resetDeleteImpact();
+            clearReferencesCache();
         }
     }
 
@@ -1924,7 +1979,11 @@ export default class MasFragmentEditor extends LitElement {
                 withToast: !dirtyCardFragmentStores.length,
                 refetchEtag: false,
             });
-            if (savedFragment) this.fragmentSaveCount += 1;
+            if (savedFragment) {
+                clearReferencesCache();
+                this.#resetDeleteImpact();
+                this.fragmentSaveCount += 1;
+            }
             if (dirtyCardFragmentStores.length && savedFragment) {
                 showToast('Fragment successfully saved.', 'positive');
             }

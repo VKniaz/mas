@@ -1,7 +1,8 @@
 import { expect } from '@open-wc/testing';
 import sinon from 'sinon';
 import { CARD_MODEL_PATH, COLLECTION_MODEL_PATH, PROMOTION_MODEL_PATH } from '../../src/constants.js';
-import { loadDeleteImpact, withDeadline } from '../../src/references/delete-impact.js';
+import { loadDeleteImpact, mergeUsagePages, withDeadline } from '../../src/references/delete-impact.js';
+import { clearReferencesCache, getReferencingItems } from '../../src/references/references-repository.js';
 import Store from '../../src/store.js';
 
 const ROOT = '/content/dam/mas/acom';
@@ -39,6 +40,7 @@ describe('loadDeleteImpact', () => {
     const bucket = (impact, key) => impact.buckets.find((b) => b.key === key);
 
     beforeEach(() => {
+        clearReferencesCache();
         sandbox = sinon.createSandbox();
         sandbox.stub(console, 'error');
         byId = {};
@@ -286,13 +288,13 @@ describe('loadDeleteImpact', () => {
         expect(impact.failedTargets).to.deep.equal([]);
     });
 
-    it('gives every page of a paginated reference lookup its own deadline', async () => {
+    it('bounds every page of a paginated reference lookup with one deadline', async () => {
         fragments.getReferencedByFragmentId = sandbox
             .stub()
             .callsFake(
                 (id, { cursor }) =>
                     new Promise((resolve) =>
-                        setTimeout(() => resolve(cursor ? { items: [] } : { items: [], cursor: 'next' }), 200),
+                        setTimeout(() => resolve(cursor ? { items: [] } : { items: [], cursor: 'next' }), 100),
                     ),
             );
 
@@ -300,6 +302,16 @@ describe('loadDeleteImpact', () => {
 
         expect(fragments.getReferencedByFragmentId.callCount).to.equal(2);
         expect(impact.failedTargets).to.deep.equal([]);
+    });
+
+    it("reuses the card's lookup from the details panel instead of repeating it", async () => {
+        byId['card-id'] = [collection('en_US', 'plans')];
+        await getReferencingItems({ sites: { cf: { fragments } } }, fragment);
+
+        const impact = await load();
+
+        expect(fragments.getReferencedByFragmentId.callCount).to.equal(1);
+        expect(bucket(impact, 'collections').rows).to.have.length(1);
     });
 
     it('stops quietly when cancelled, skipping the remaining targets without reporting them as failed', async () => {
@@ -413,6 +425,84 @@ describe('loadDeleteImpact', () => {
                 finishLoading();
                 await loadPromotions.firstCall.returnValue;
             }
+        });
+    });
+
+    describe('live pages', () => {
+        const page = (url, requests, region = 'Global', locale = 'en_US') => ({ url, locale, requests, countries: [], region });
+        const usageOf = (pages, updatedAt = '2026-12-01T10:00:00.000Z') => ({ available: true, updatedAt, pages });
+
+        it('is skipped without an IO backend', async () => {
+            const impact = await load([EN_CA_PATH]);
+
+            expect(impact.usage).to.equal(null);
+        });
+
+        it('requests the card and every variation with a known id in one call, merging their pages', async () => {
+            const fetchUsage = sandbox.stub().resolves({
+                available: true,
+                items: {
+                    'card-id': usageOf([page('https://www.adobe.com/plans', 10, 'Global')]),
+                    'ca-id': usageOf(
+                        [page('https://www.adobe.com/plans', 30, 'LATAM/Americas'), page('https://www.adobe.com/ca', 5)],
+                        '2026-12-01T11:00:00.000Z',
+                    ),
+                    'ie-id': usageOf([page('https://www.adobe.com/ie', 7, 'EMEA', 'en_IE')]),
+                },
+            });
+
+            const impact = await load([EN_CA_PATH, EN_IE_PATH], { fetchUsage });
+
+            expect(fetchUsage.callCount).to.equal(1);
+            expect(fetchUsage.firstCall.args[0]).to.have.members(['card-id', 'ca-id', 'ie-id']);
+            expect(impact.usage).to.deep.equal({
+                available: true,
+                updatedAt: '2026-12-01T11:00:00.000Z',
+                pages: [
+                    { ...page('https://www.adobe.com/plans', 40, 'LATAM/Americas'), via: [] },
+                    { ...page('https://www.adobe.com/ie', 7, 'EMEA', 'en_IE'), via: [EN_IE_PATH] },
+                    { ...page('https://www.adobe.com/ca', 5), via: [EN_CA_PATH] },
+                ],
+            });
+        });
+
+        it('leaves out a variation it cannot resolve to an id', async () => {
+            const fetchUsage = sandbox.stub().resolves({ available: true, items: { 'card-id': usageOf([]) } });
+            fragmentsByPath = {};
+
+            await load([EN_IE_PATH], { fetchUsage });
+
+            expect(fetchUsage.firstCall.args[0]).to.deep.equal(['card-id']);
+        });
+
+        it('reports unavailable usage without failing a target', async () => {
+            const fetchUsage = sandbox.stub().resolves({ available: false });
+
+            const impact = await load([], { fetchUsage });
+
+            expect(impact.usage).to.deep.equal({ available: false });
+            expect(impact.failedTargets).to.deep.equal([]);
+        });
+
+        it('reports a usage lookup that does not answer in time as unavailable', async () => {
+            const fetchUsage = sandbox.stub().returns(new Promise(() => {}));
+
+            const impact = await load([], { fetchUsage, timeoutMs: 20 });
+
+            expect(impact.usage).to.deep.equal({ available: false });
+        });
+
+        it('lists a page requested through several variations once, via each of them', () => {
+            const { pages } = mergeUsagePages([
+                { path: EN_CA_PATH, usage: usageOf([page('https://www.adobe.com/a', 2)]) },
+                { path: EN_IE_PATH, usage: usageOf([page('https://www.adobe.com/a', 3)]) },
+                { path: null, usage: usageOf([page('https://www.adobe.com/a', 1, 'Global', 'fr_FR')]) },
+            ]);
+
+            expect(pages).to.deep.equal([
+                { ...page('https://www.adobe.com/a', 5), via: [EN_CA_PATH, EN_IE_PATH] },
+                { ...page('https://www.adobe.com/a', 1, 'Global', 'fr_FR'), via: [] },
+            ]);
         });
     });
 

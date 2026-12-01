@@ -303,4 +303,67 @@ describe('mas-delete-impact', () => {
             'Parent lookup unavailable. The impact list may be incomplete.',
         ]);
     });
+
+    describe('live pages', () => {
+        const page = (path, requests, extra = {}) => ({
+            url: `https://www.adobe.com/${path}`,
+            locale: 'en_US',
+            requests,
+            countries: ['us'],
+            region: 'LATAM/Americas',
+            via: [],
+            ...extra,
+        });
+        const usage = (pages, updatedAt = '2026-12-01T10:00:00.000Z') => ({ available: true, updatedAt, pages });
+
+        it('lists each page as a link with its locale, region, requests and the variation it came through', async () => {
+            const el = await mount({
+                variationsToDelete: [EN_CA_PATH],
+                value: impact([], { usage: usage([page('plans', 1200), page('ca/plans', 7, { via: [EN_CA_PATH] })]) }),
+            });
+
+            expect(sections(el)).to.deep.equal(['variations', 'live-pages']);
+            const rows = [...el.shadowRoot.querySelectorAll('.live-pages .impact-row')];
+            const link = rows[0].querySelector('a');
+            expect(link.getAttribute('href')).to.equal('https://www.adobe.com/plans');
+            expect(link.target).to.equal('_blank');
+            expect(link.textContent.trim()).to.equal('www.adobe.com/plans');
+            expect(rows.map((r) => r.querySelector('.impact-row-meta').textContent)).to.deep.equal([
+                `en_US · LATAM/Americas · ${(1200).toLocaleString()} req`,
+                'en_US · LATAM/Americas · 7 req · via en_CA variation',
+            ]);
+            expect(text(el, '.live-pages .impact-footnote')).to.equal(
+                `From CDN traffic. Updated ${new Date('2026-12-01T10:00:00.000Z').toLocaleString()}.`,
+            );
+        });
+
+        it('counts the live pages in the summary', async () => {
+            const el = await mount({ value: impact([], { usage: usage([page('a', 3), page('b', 1)]) }) });
+
+            expect(text(el, '.impact-summary')).to.equal('This deletes the card. 2 live pages showed it in the last 7 days.');
+        });
+
+        it('caps the pages at 5 rows with "Show all"', async () => {
+            const pages = Array.from({ length: 7 }, (_, index) => page(`p${index}`, 10 - index));
+            const el = await mount({ value: impact([], { usage: usage(pages) }) });
+
+            expect(el.shadowRoot.querySelectorAll('.live-pages .impact-row')).to.have.length(5);
+            expect(text(el, '.live-pages .show-all')).to.equal('Show all 7');
+            expect(el.shadowRoot.querySelector('.live-pages .impact-group-label')).to.be.null;
+        });
+
+        it('hides the section when no page requested the card', async () => {
+            const el = await mount({ value: impact([], { usage: usage([]) }) });
+
+            expect(text(el, '.impact-summary')).to.equal('Nothing else uses this card.');
+            expect(sections(el)).to.deep.equal([]);
+        });
+
+        it('warns when live page data is unavailable', async () => {
+            const el = await mount({ value: impact([], { usage: { available: false } }) });
+
+            expect(text(el, '.impact-warning')).to.equal('Live page data unavailable.');
+            expect(text(el, '.impact-summary')).to.not.include('Nothing else uses');
+        });
+    });
 });

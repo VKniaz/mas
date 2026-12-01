@@ -118,6 +118,12 @@ export const styles = css`
         color: var(--spectrum-neutral-subdued-content-color-default);
     }
 
+    .impact-footnote {
+        margin-top: var(--spectrum-spacing-100);
+        font-size: var(--spectrum-font-size-75);
+        color: var(--spectrum-neutral-subdued-content-color-default);
+    }
+
     .show-all {
         margin-top: var(--spectrum-spacing-50);
         --mod-actionbutton-content-color-default: var(--spectrum-blue-900);

@@ -25,8 +25,8 @@ const lastSegment = (path) => path.split('/').pop();
 
 /**
  * Body of the delete confirmation dialog: what deleting the fragment takes with it. Lists the
- * variations deleted with it and the Studio items that will no longer include it, from the result
- * of `loadDeleteImpact`. Purely presentational: the editor owns the load, the heading and the buttons.
+ * variations deleted with it, the Studio items that will no longer include it and the live pages
+ * that requested it, from the result of `loadDeleteImpact`. Purely presentational: the editor owns the load, the heading and the buttons.
  */
 export class MasDeleteImpact extends LitElement {
     static styles = styles;
@@ -43,6 +43,7 @@ export class MasDeleteImpact extends LitElement {
     #referenceTitles = new Map();
     #variationGroups = [];
     #studioItemCount = 0;
+    #livePages = [];
 
     constructor() {
         super();
@@ -63,6 +64,7 @@ export class MasDeleteImpact extends LitElement {
         }
         if (changedProperties.has('impact')) {
             this.#studioItemCount = this.#buckets.reduce((count, bucket) => count + bucket.rows.length, 0);
+            this.#livePages = this.impact?.usage?.available ? this.impact.usage.pages : [];
         }
     }
 
@@ -110,14 +112,14 @@ export class MasDeleteImpact extends LitElement {
         (firstRevealed.querySelector('a') ?? firstRevealed).focus();
     }
 
-    #renderGroup(group, renderRow) {
+    #renderGroup(group, renderRow, titleId) {
         const expanded = this.expandedGroups.has(group.key);
         const rows = expanded ? group.rows : group.rows.slice(0, ROW_CAP);
-        const labelId = `${group.key}-label`;
+        const labelId = group.label ? `${group.key}-label` : titleId;
         const rowsId = `${group.key}-rows`;
         return html`
             <div class="impact-group">
-                <h3 class="impact-group-label" id=${labelId}>${group.label}</h3>
+                ${group.label ? html`<h3 class="impact-group-label" id=${labelId}>${group.label}</h3>` : nothing}
                 <ul class="impact-rows" id=${rowsId} aria-labelledby=${labelId}>
                     ${rows.map(renderRow)}
                 </ul>
@@ -138,7 +140,7 @@ export class MasDeleteImpact extends LitElement {
         `;
     }
 
-    #renderSection({ className, icon, title, count, hint, groups, renderRow }) {
+    #renderSection({ className, icon, title, count, hint, groups, renderRow, footnote }) {
         const titleId = `${className}-title`;
         return html`
             <section class="impact-section ${className}" aria-labelledby=${titleId}>
@@ -148,7 +150,8 @@ export class MasDeleteImpact extends LitElement {
                     <sp-badge class="impact-count" size="s" variant="neutral">${count}</sp-badge>
                 </div>
                 ${hint ? html`<div class="impact-hint">${hint}</div>` : nothing}
-                ${groups.map((group) => this.#renderGroup(group, renderRow))}
+                ${groups.map((group) => this.#renderGroup(group, renderRow, titleId))}
+                ${footnote ? html`<div class="impact-footnote">${footnote}</div>` : nothing}
             </section>
         `;
     }
@@ -178,6 +181,28 @@ export class MasDeleteImpact extends LitElement {
                       </a>`
                     : html`<span class="impact-row-name">${title}</span>`}
                 ${meta ? html`<span class="impact-row-meta">${meta}</span>` : nothing}
+            </li>
+        `;
+    };
+
+    #renderPageRow = (page) => {
+        const label = page.url.replace(/^https?:\/\//, '');
+        const meta = [page.locale, page.region, `${page.requests.toLocaleString()} req`, this.#viaLabel(page.via)]
+            .filter(Boolean)
+            .join(' · ');
+        return html`
+            <li class="impact-row" tabindex="-1">
+                <a
+                    class="impact-row-link"
+                    href=${page.url}
+                    target="_blank"
+                    rel="noopener"
+                    aria-label="${label} (opens in new tab)"
+                >
+                    <span>${label}</span>
+                    <sp-icon-open-in size="s"></sp-icon-open-in>
+                </a>
+                <span class="impact-row-meta">${meta}</span>
             </li>
         `;
     };
@@ -212,12 +237,28 @@ export class MasDeleteImpact extends LitElement {
         });
     }
 
+    get #livePagesSection() {
+        const count = this.#livePages.length;
+        if (!count) return nothing;
+        const { updatedAt } = this.impact.usage;
+        return this.#renderSection({
+            className: 'live-pages',
+            icon: html`<sp-icon-globe-grid size="s"></sp-icon-globe-grid>`,
+            title: 'Live pages showing it',
+            count,
+            groups: [{ key: 'live-pages', rows: this.#livePages }],
+            renderRow: this.#renderPageRow,
+            footnote: `From CDN traffic.${updatedAt ? ` Updated ${new Date(updatedAt).toLocaleString()}.` : ''}`,
+        });
+    }
+
     get #summary() {
         const noun = this.#noun;
         const variationCount = this.variationsToDelete.length;
         const studioItemCount = this.#studioItemCount;
+        const livePageCount = this.#livePages.length;
         const parentLink = this.isVariation ? html` Its parent's variation link is removed.` : nothing;
-        if (!variationCount && !studioItemCount && !this.#lookupFailed) {
+        if (!variationCount && !studioItemCount && !livePageCount && !this.#lookupFailed) {
             return html`<p class="impact-summary">Nothing else uses this ${noun}.${parentLink}</p>`;
         }
         return html`<p class="impact-summary">
@@ -227,13 +268,19 @@ export class MasDeleteImpact extends LitElement {
                 : nothing}${studioItemCount
                 ? html`${variationCount ? ',' : ''} and removes ${variationCount ? 'them' : 'it'} from
                       <strong>${plural(studioItemCount, 'Studio item')}</strong>`
-                : nothing}.${parentLink}
+                : nothing}.${livePageCount
+                ? html` <strong>${plural(livePageCount, 'live page')}</strong> showed ${variationCount ? 'them' : 'it'} in the
+                      last 7 days.`
+                : nothing}${parentLink}
         </p>`;
     }
 
     get #lookupFailed() {
         return Boolean(
-            this.impact?.failedTargets?.length || this.impact?.promotionLookupFailed || this.impact?.parentLookupFailed,
+            this.impact?.failedTargets?.length ||
+                this.impact?.promotionLookupFailed ||
+                this.impact?.parentLookupFailed ||
+                this.impact?.usage?.available === false,
         );
     }
 
@@ -245,6 +292,7 @@ export class MasDeleteImpact extends LitElement {
         }
         if (this.impact?.promotionLookupFailed) messages.push('Promo project lookup unavailable.');
         if (this.impact?.parentLookupFailed) messages.push('Parent lookup unavailable. The impact list may be incomplete.');
+        if (this.impact?.usage?.available === false) messages.push('Live page data unavailable.');
         if (!messages.length) return nothing;
         return html`<div class="impact-warning">${messages.map((message) => html`<p>${message}</p>`)}</div>`;
     }
@@ -265,11 +313,12 @@ export class MasDeleteImpact extends LitElement {
     get #details() {
         const variationsSection = this.#variationsSection;
         const removedFromSection = this.#removedFromSection;
-        const hasImpact = variationsSection !== nothing || removedFromSection !== nothing;
+        const livePagesSection = this.#livePagesSection;
+        const hasImpact = [variationsSection, removedFromSection, livePagesSection].some((section) => section !== nothing);
         return html`
             ${hasImpact
                 ? html`<div class="impact-box" role="region" aria-label="Deletion impact" tabindex="0">
-                      ${variationsSection} ${removedFromSection}
+                      ${variationsSection} ${removedFromSection} ${livePagesSection}
                   </div>`
                 : nothing}
             <div class="irreversible">

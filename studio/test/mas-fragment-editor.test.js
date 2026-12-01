@@ -24,11 +24,13 @@ import Events from '../src/events.js';
 import { extractLocaleFromPath } from '../src/utils.js';
 import { nothing, render } from 'lit';
 import { makeSearchStub } from './helpers/aem-tag-fetch.js';
+import { clearReferencesCache } from '../src/references/references-repository.js';
 
 describe('MasFragmentEditor', () => {
     let sandbox;
 
     beforeEach(() => {
+        clearReferencesCache();
         sandbox = sinon.createSandbox();
         Store.page.value = PAGE_NAMES.FRAGMENT_EDITOR;
     });
@@ -2057,6 +2059,75 @@ describe('MasFragmentEditor', () => {
                 expect(el.showDeleteDialog).to.be.false;
                 expect(el.deleteImpact).to.be.null;
                 expect(el.deleteImpactLoading).to.be.false;
+            });
+
+            describe('prefetch', () => {
+                it('starts the load on hover without opening the dialog, and the dialog reuses it', async () => {
+                    await el.prefetchDeleteImpact();
+                    await waitUntil(() => getReferencedByFragmentId.called);
+
+                    expect(el.showDeleteDialog).to.be.false;
+                    expect(el.deleteImpact).to.be.null;
+
+                    await el.prefetchDeleteImpact();
+                    pendingLookup.resolve({ items: [] });
+                    await el.deleteFragment();
+                    await waitUntil(() => !el.deleteImpactLoading);
+
+                    expect(getReferencedByFragmentId.callCount).to.equal(1);
+                    expect(el.deleteImpact).to.include({ checked: 1, total: 1 });
+                });
+
+                it('shows a prefetched result at once when the dialog opens', async () => {
+                    pendingLookup.resolve({ items: [] });
+                    await el.prefetchDeleteImpact();
+                    await waitUntil(() => getReferencedByFragmentId.called);
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+
+                    await el.deleteFragment();
+
+                    expect(getReferencedByFragmentId.callCount).to.equal(1);
+                    expect(el.deleteImpactLoading).to.be.false;
+                    expect(el.deleteImpact).to.include({ checked: 1, total: 1 });
+                });
+
+                it('aborts the prefetch when the fragment switches', async () => {
+                    await el.prefetchDeleteImpact();
+                    await waitUntil(() => getReferencedByFragmentId.called);
+                    const { abortController } = getReferencedByFragmentId.firstCall.args[1];
+                    sandbox.stub(el, 'fragmentId').get(() => null);
+
+                    await el.initFragment();
+                    await new Promise((resolve) => setTimeout(resolve));
+
+                    expect(abortController.signal.aborted).to.be.true;
+                });
+
+                it('does not prefetch a promo variation the author cannot delete', async () => {
+                    sandbox.stub(el, 'canDeleteFragment').get(() => false);
+
+                    await el.prefetchDeleteImpact();
+                    await new Promise((resolve) => setTimeout(resolve));
+
+                    expect(getReferencedByFragmentId.called).to.be.false;
+                });
+
+                it('looks the references up again after a save', async () => {
+                    const fragment = new Fragment({ id: 'card-id', path: '/content/dam/mas/sandbox/en_US/card', fields: [] });
+                    el.inEdit.value = new FragmentStore(fragment);
+                    mockRepo.saveFragment = sandbox.stub().callsFake(async (store) => store.get());
+                    pendingLookup.resolve({ items: [] });
+                    await el.prefetchDeleteImpact();
+                    await waitUntil(() => getReferencedByFragmentId.called);
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+
+                    await el.saveFragment();
+                    await el.deleteFragment();
+                    await waitUntil(() => !el.deleteImpactLoading);
+
+                    expect(mockRepo.saveFragment.called).to.be.true;
+                    expect(getReferencedByFragmentId.callCount).to.equal(2);
+                });
             });
 
             it('enables Delete after a failed lookup', async () => {
