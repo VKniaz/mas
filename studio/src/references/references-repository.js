@@ -85,7 +85,18 @@ export function isExcludedReference(reference, openFragmentTokens) {
     if (reference.model?.path === PROMOTION_MODEL_PATH) return false;
     if (isCrossSurfaceReference(reference.path, openFragmentTokens.surface)) return true;
     if (getReferenceType(reference).grouping !== 'locale') return false;
-    const tokens = parsePathTokens(reference.path);
+    return isSelfLocaleVariationPath(reference.path, openFragmentTokens);
+}
+
+/**
+ * Tells whether a path is a locale variation of the fragment currently open, from the path alone.
+ *
+ * @param {string} path
+ * @param {{ surface: string, fragmentPath: string }} openFragmentTokens
+ * @returns {boolean}
+ */
+export function isSelfLocaleVariationPath(path, openFragmentTokens) {
+    const tokens = parsePathTokens(path);
     if (!tokens) return false;
     return isSelfLocaleVariationReference(
         tokens.surface,
@@ -112,14 +123,25 @@ export function chooseRepresentative(items, openLocale, defaultLocale) {
 }
 
 /**
+ * Unions the `via` variation paths of the items behind one row. An item reached directly carries none.
+ *
+ * @param {Array<Object>} items
+ * @returns {string[]}
+ */
+function collectVia(items) {
+    return [...new Set(items.flatMap((item) => item.via ?? []))];
+}
+
+/**
  * Groups filtered, non-project references by logical collection across locales, one row per
  * collection. Rows group on `surface + '/' + fragmentPath`, so locale copies collapse into one; a
  * path `PATH_TOKENS` cannot parse keeps its raw path as the key rather than being dropped.
+ * Each row lists the locales of its copies and the variation paths (`via`) they were reached through.
  *
  * @param {Array<Object>} items filtered `referencedBy` items (projects already removed)
  * @param {{ surface: string, parsedLocale: string|null, fragmentPath: string }} openFragmentTokens
  * @param {string} [openLocale] locale of the fragment currently open in the editor
- * @returns {Array<{ title: string|null, path: string, link: string|null }>}
+ * @returns {Array<{ title: string|null, path: string, link: string|null, locales: string[], via: string[] }>}
  */
 export function groupReferencesByCollection(items, openFragmentTokens, openLocale) {
     const groups = new Map();
@@ -138,6 +160,8 @@ export function groupReferencesByCollection(items, openFragmentTokens, openLocal
             title: representative.title ?? null,
             path: representative.path,
             link: buildCardsDeepLink(representative, representative.surface),
+            locales: [...new Set(groupItems.map((item) => item.locale).filter(Boolean))],
+            via: collectVia(groupItems),
         };
     });
 }
@@ -148,18 +172,23 @@ export function groupReferencesByCollection(items, openFragmentTokens, openLocal
  *
  * @param {Array<Object>} items filtered `referencedBy` items of a single flat reference type
  * @param {(item: Object) => string|null} [buildLink] deep link for a row
- * @returns {Array<{ title: string|null, path: string, link: string|null }>}
+ * @returns {Array<{ title: string|null, path: string, link: string|null, via: string[] }>}
  */
 export function groupFlatReferences(items, buildLink) {
     const byPath = new Map();
     for (const item of items) {
-        if (!byPath.has(item.path)) byPath.set(item.path, item);
+        if (!byPath.has(item.path)) byPath.set(item.path, []);
+        byPath.get(item.path).push(item);
     }
-    return Array.from(byPath.values()).map((item) => ({
-        title: item.title ?? null,
-        path: item.path,
-        link: buildLink ? buildLink(item) : null,
-    }));
+    return Array.from(byPath.values()).map((pathItems) => {
+        const [item] = pathItems;
+        return {
+            title: item.title ?? null,
+            path: item.path,
+            link: buildLink ? buildLink(item) : null,
+            via: collectVia(pathItems),
+        };
+    });
 }
 
 /**
@@ -251,20 +280,29 @@ export function bucketReferences(items, openFragmentTokens, openLocale, promotio
  * single-request client. Incomplete traversal throws so callers cannot display partial counts
  * as authoritative when the page bound is reached or the server repeats a cursor.
  *
+ * `request` runs each page request with the controller it is given, so a caller can bound every
+ * page with its own deadline; by default every page uses `abortController`.
+ *
  * @param {import('../aem/aem.js').AEM} aem
  * @param {string} fragmentId
- * @param {{ abortController?: AbortController }} [options]
+ * @param {{ abortController?: AbortController, request?: (send: (controller?: AbortController) => Promise<Object>) => Promise<Object> }} [options]
  * @returns {Promise<Array<Object>>}
  */
-export async function fetchAllReferencingItems(aem, fragmentId, { abortController } = {}) {
+export async function fetchAllReferencingItems(
+    aem,
+    fragmentId,
+    { abortController, request = (send) => send(abortController) } = {},
+) {
     const items = [];
     let cursor;
     for (let pageIndex = 0; pageIndex < REFERENCED_BY_MAX_PAGES; pageIndex += 1) {
-        const page = await aem.sites.cf.fragments.getReferencedByFragmentId(fragmentId, {
-            cursor,
-            limit: REFERENCED_BY_PAGE_LIMIT,
-            abortController,
-        });
+        const page = await request((controller) =>
+            aem.sites.cf.fragments.getReferencedByFragmentId(fragmentId, {
+                cursor,
+                limit: REFERENCED_BY_PAGE_LIMIT,
+                abortController: controller,
+            }),
+        );
         items.push(...page.items);
         if (!page.cursor) return items;
         if (page.cursor === cursor) throw new Error('Reference lookup incomplete: repeated cursor');
@@ -283,7 +321,7 @@ export async function fetchAllReferencingItems(aem, fragmentId, { abortControlle
  * @param {() => Promise<Array<Object>>} [loadPromotionProjects]
  * @returns {Promise<{ project: Object|null, failed: boolean }>}
  */
-async function findPromotionProjectForVariation(fragment, loadPromotionProjects) {
+export async function findPromotionProjectForVariation(fragment, loadPromotionProjects) {
     const promotionTagId = getPromotionTagFromFragment(fragment);
     if (!promotionTagId || !loadPromotionProjects) return { project: null, failed: false };
     try {
@@ -294,6 +332,32 @@ async function findPromotionProjectForVariation(fragment, loadPromotionProjects)
         console.error('Failed to resolve the promotion project:', error);
         return { project: null, failed: true };
     }
+}
+
+/**
+ * Path tokens of a fragment, the reference point of the exclusion predicates. A path PATH_TOKENS
+ * cannot parse has no surface, so the surface-based exclusions are skipped.
+ *
+ * @param {{ path: string }} fragment
+ * @returns {{ surface: string|null, parsedLocale: string|null, fragmentPath: string }}
+ */
+export function getFragmentTokens(fragment) {
+    return parsePathTokens(fragment.path) ?? { surface: null, parsedLocale: null, fragmentPath: fragment.path };
+}
+
+/**
+ * Fetches every page of the GET-by-id `referencedBy` endpoint for one fragment and drops the false
+ * positives (self-locale variations, cross-surface clones).
+ *
+ * @param {import('../aem/aem.js').AEM} aem
+ * @param {{ id: string, path: string }} fragment
+ * @param {{ abortController?: AbortController, request?: Function }} [options] see `fetchAllReferencingItems`
+ * @returns {Promise<Array<Object>>}
+ */
+export async function getReferencingItems(aem, fragment, options) {
+    const fragmentTokens = getFragmentTokens(fragment);
+    const items = await fetchAllReferencingItems(aem, fragment.id, options);
+    return items.filter((item) => !isExcludedReference(item, fragmentTokens));
 }
 
 /**
@@ -309,14 +373,8 @@ async function findPromotionProjectForVariation(fragment, loadPromotionProjects)
  * @returns {Promise<{ buckets: Array<{ key: string, label: string, rows: Array<Object> }>, promotionLookupFailed: boolean }>}
  */
 export async function getReferencingFragments(aem, fragment, { abortController, loadPromotionProjects } = {}) {
-    // A path PATH_TOKENS cannot parse has no surface, so the surface-based exclusions are skipped.
-    const openFragmentTokens = parsePathTokens(fragment.path) ?? {
-        surface: null,
-        parsedLocale: null,
-        fragmentPath: fragment.path,
-    };
-    const items = await fetchAllReferencingItems(aem, fragment.id, { abortController });
-    const kept = items.filter((item) => !isExcludedReference(item, openFragmentTokens));
+    const openFragmentTokens = getFragmentTokens(fragment);
+    const kept = await getReferencingItems(aem, fragment, { abortController });
     const promotion = await findPromotionProjectForVariation(fragment, loadPromotionProjects);
     return {
         buckets: bucketReferences(

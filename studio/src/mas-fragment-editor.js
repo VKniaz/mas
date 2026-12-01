@@ -35,7 +35,6 @@ import {
     showToast,
     createKeyedAsyncLoader,
     MODEL_WEB_COMPONENT_MAPPING,
-    describeVariationsToDelete,
 } from './utils.js';
 import { getSpectrumVersion } from './constants/icon-library.js';
 import {
@@ -678,6 +677,8 @@ export default class MasFragmentEditor extends LitElement {
         previewResolved: { type: Boolean, state: true },
         previewError: { type: String, state: true },
         variationsToDelete: { type: Array, state: true },
+        deleteImpact: { type: Object, state: true },
+        deleteImpactLoading: { type: Boolean, state: true },
         initState: { type: String, state: true },
         groupedVariationOrphanMessage: { type: String, state: true },
         promotionGeoOptions: { type: Array, state: true },
@@ -721,6 +722,7 @@ export default class MasFragmentEditor extends LitElement {
     #translatedLocalesRequest = null;
     #pendingVariationParents = new Map();
     #pendingPromoRefresh = null;
+    #deleteImpactAbortController = null;
     #countdownNoticeTimer;
     #promotionGeoOptionsLoader = createKeyedAsyncLoader();
     #disabledPromoGeoOptionsLoader = createKeyedAsyncLoader();
@@ -740,6 +742,9 @@ export default class MasFragmentEditor extends LitElement {
         this.previewError = null;
         this.discardPromiseResolver = null;
         this.variationsToDelete = [];
+        this.deleteImpact = null;
+        this.deleteImpactLoading = false;
+        this.deleteImpactLoad = null;
         this.initState = MasFragmentEditor.INIT_STATE.IDLE;
         this.groupedVariationOrphanMessage = null;
         this.promotionGeoOptions = [];
@@ -777,6 +782,7 @@ export default class MasFragmentEditor extends LitElement {
         popItemsSelectionStore(this.#itemsSelectionStoreToken);
         this.#itemsSelectionStoreToken = null;
         clearTimeout(this.#countdownNoticeTimer);
+        this.#resetDeleteImpact();
     }
 
     willUpdate(changedProperties) {
@@ -1397,6 +1403,8 @@ export default class MasFragmentEditor extends LitElement {
         const fragmentId = this.fragmentId;
         this.#pendingPromoRefresh = null;
         this.variationsToDelete = [];
+        this.showDeleteDialog = false;
+        this.#resetDeleteImpact();
 
         if (!fragmentId) {
             console.error('No fragment ID in store');
@@ -1694,10 +1702,68 @@ export default class MasFragmentEditor extends LitElement {
             showToast('You do not have permission to delete promo variations.', 'negative');
             return;
         }
+        this.deleteImpactLoad = this.#loadDeleteImpact(isVariation);
         this.showDeleteDialog = true;
     }
 
+    /**
+     * Loads what deleting the open fragment takes with it, for the delete dialog. A newer load or a
+     * reset supersedes it, so a stale result never reaches the dialog.
+     * @param {boolean} isVariation
+     */
+    async #loadDeleteImpact(isVariation) {
+        this.#deleteImpactAbortController?.abort();
+        const abortController = new AbortController();
+        this.#deleteImpactAbortController = abortController;
+        const fragment = this.fragment;
+        const isCurrent = () => this.#deleteImpactAbortController === abortController && this.fragment?.id === fragment.id;
+        const variationsToDelete = this.variationsToDelete;
+        const total = variationsToDelete.length + 1;
+        this.deleteImpact = { checked: 0, total };
+        this.deleteImpactLoading = true;
+        try {
+            const parentFetch = isVariation
+                ? this.editorContextStore.getLocaleDefaultFragmentAsync().then(
+                      (parent) => ({ parent }),
+                      (error) => ({ error }),
+                  )
+                : null;
+            const [{ loadDeleteImpact, withDeadline, DELETE_IMPACT_TIMEOUT_MS }] = await Promise.all([
+                import('./references/delete-impact.js'),
+                import('./references/mas-delete-impact.js'),
+            ]);
+            if (!isCurrent()) return;
+            const { parent, error: parentError } = parentFetch
+                ? await withDeadline(abortController, DELETE_IMPACT_TIMEOUT_MS, () => parentFetch).catch((error) => ({ error }))
+                : {};
+            if (!isCurrent()) return;
+            if (parentError) console.error('Delete impact: parent lookup failed:', parentError);
+            const impact = await loadDeleteImpact(this.repository, fragment, variationsToDelete, {
+                abortController,
+                parentPath: parent?.path,
+                onProgress: (progress) => {
+                    if (isCurrent()) this.deleteImpact = { ...this.deleteImpact, ...progress };
+                },
+            });
+            if (isCurrent()) this.deleteImpact = { ...impact, parentLookupFailed: Boolean(parentError) };
+        } catch (error) {
+            if (!isCurrent()) return;
+            console.error('Failed to check what the delete affects:', error);
+            this.deleteImpact = { buckets: [], checked: 0, total, failedTargets: [fragment.path, ...variationsToDelete] };
+        } finally {
+            if (isCurrent()) this.deleteImpactLoading = false;
+        }
+    }
+
+    #resetDeleteImpact() {
+        this.#deleteImpactAbortController?.abort();
+        this.#deleteImpactAbortController = null;
+        this.deleteImpact = null;
+        this.deleteImpactLoading = false;
+    }
+
     async confirmDelete() {
+        if (this.deleteImpactLoading || this.deleteInProgress) return;
         if (!this.canDeleteFragment) {
             showToast('You do not have permission to delete promo variations.', 'negative');
             return;
@@ -1744,6 +1810,7 @@ export default class MasFragmentEditor extends LitElement {
             this.deleteInProgress = false;
         } finally {
             this.showDeleteDialog = false;
+            this.#resetDeleteImpact();
         }
     }
 
@@ -1751,6 +1818,7 @@ export default class MasFragmentEditor extends LitElement {
         if (this.deleteInProgress) return;
         this.showDeleteDialog = false;
         this.variationsToDelete = [];
+        this.#resetDeleteImpact();
     }
 
     get isPromotionProject() {
@@ -1960,16 +2028,15 @@ export default class MasFragmentEditor extends LitElement {
         }
     }
 
+    get deleteDialogHeading() {
+        const title = this.fragment?.title?.trim();
+        if (title) return `Delete "${title}"?`;
+        return this.fragment?.model?.path === COLLECTION_MODEL_PATH ? 'Delete this collection?' : 'Delete this card?';
+    }
+
     get deleteConfirmationDialog() {
         if (!this.showDeleteDialog) return nothing;
-        const hasVariations = this.variationsToDelete.length > 0;
-        const message = hasVariations
-            ? html`<p>Are you sure you want to delete this fragment?</p>
-                  <p>
-                      <strong>Warning:</strong> This will also delete
-                      ${describeVariationsToDelete(this.fragment, this.variationsToDelete)}. This action cannot be undone.
-                  </p>`
-            : html`<p>Are you sure you want to delete this fragment? This action cannot be undone.</p>`;
+        const deleteDisabled = this.deleteInProgress || this.deleteImpactLoading;
         return html`
             <sp-underlay open @click="${this.deleteInProgress ? undefined : this.cancelDelete}"></sp-underlay>
             <sp-dialog
@@ -1978,12 +2045,24 @@ export default class MasFragmentEditor extends LitElement {
                 @sp-dialog-confirm="${this.confirmDelete}"
                 @sp-dialog-dismiss="${this.cancelDelete}"
             >
-                <h1 slot="heading">Confirm Deletion</h1>
-                ${message}
-                <sp-button slot="button" variant="secondary" ?disabled=${this.deleteInProgress} @click="${this.cancelDelete}">
+                <h1 slot="heading">${this.deleteDialogHeading}</h1>
+                <mas-delete-impact
+                    .fragment=${this.fragment}
+                    .variationsToDelete=${this.variationsToDelete}
+                    .impact=${this.deleteImpact}
+                    .loading=${this.deleteImpactLoading}
+                    .isVariation=${this.editorContextStore.isVariation(this.fragment?.id)}
+                ></mas-delete-impact>
+                <sp-button
+                    slot="button"
+                    variant="secondary"
+                    treatment="outline"
+                    ?disabled=${this.deleteInProgress}
+                    @click="${this.cancelDelete}"
+                >
                     Cancel
                 </sp-button>
-                <sp-button slot="button" variant="accent" ?disabled=${this.deleteInProgress} @click="${this.confirmDelete}">
+                <sp-button slot="button" variant="negative" ?disabled=${deleteDisabled} @click="${this.confirmDelete}">
                     Delete
                 </sp-button>
             </sp-dialog>
