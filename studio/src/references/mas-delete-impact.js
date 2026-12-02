@@ -3,6 +3,7 @@ import { styles } from './mas-delete-impact.css.js';
 import { COLLECTION_MODEL_PATH, ROOT_PATH } from '../constants.js';
 import { classifyVariationsToDelete, extractLocaleFromPath } from '../utils.js';
 import { getPromoNameFromPromoVariationPath, isPromoVariationPath } from '../promotions/promotion-model.js';
+import { hasDeleteImpactFailures } from './references-repository.js';
 
 const ROW_CAP = 5;
 
@@ -187,6 +188,7 @@ export class MasDeleteImpact extends LitElement {
 
     #renderPageRow = (page) => {
         const label = page.url.replace(/^https?:\/\//, '');
+        const accessibleName = [label, page.locale].filter(Boolean).join(', ');
         const meta = [page.locale, page.region, `${page.requests.toLocaleString()} req`, this.#viaLabel(page.via)]
             .filter(Boolean)
             .join(' · ');
@@ -197,7 +199,7 @@ export class MasDeleteImpact extends LitElement {
                     href=${page.url}
                     target="_blank"
                     rel="noopener"
-                    aria-label="${label} (opens in new tab)"
+                    aria-label="${accessibleName} (opens in new tab)"
                 >
                     <span>${label}</span>
                     <sp-icon-open-in size="s"></sp-icon-open-in>
@@ -276,12 +278,7 @@ export class MasDeleteImpact extends LitElement {
     }
 
     get #lookupFailed() {
-        return Boolean(
-            this.impact?.failedTargets?.length ||
-                this.impact?.promotionLookupFailed ||
-                this.impact?.parentLookupFailed ||
-                this.impact?.usage?.available === false,
-        );
+        return hasDeleteImpactFailures(this.impact);
     }
 
     get #warnings() {

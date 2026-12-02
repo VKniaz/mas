@@ -42,10 +42,10 @@ describe('references-repository', () => {
 
     beforeEach(() => {
         sandbox = sinon.createSandbox();
-        clearReferencesCache();
     });
 
     afterEach(() => {
+        clearReferencesCache();
         sandbox.restore();
     });
 

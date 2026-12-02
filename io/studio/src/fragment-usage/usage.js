@@ -52,9 +52,9 @@ async function readUsages(fragmentIds) {
     for (let start = 0; start < fragmentIds.length; start += BATCH_READ_CONCURRENCY) {
         const chunk = fragmentIds.slice(start, start + BATCH_READ_CONCURRENCY);
         const records = await Promise.all(chunk.map((fragmentId) => readUsage(fragmentId, state)));
-        chunk.forEach((fragmentId, index) => {
+        for (const [index, fragmentId] of chunk.entries()) {
             items[fragmentId] = toUsage(records[index]);
-        });
+        }
     }
     return items;
 }

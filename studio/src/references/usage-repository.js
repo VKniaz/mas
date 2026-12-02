@@ -11,6 +11,7 @@
  */
 
 import { REGION_GROUPS } from '../locales.js';
+import { REFERENCES_CACHE_TTL_MS, getReferencesCacheGeneration } from './references-repository.js';
 
 const IMS_ORG_ID = '3B962FB55F5F922E0A495C88';
 
@@ -229,29 +230,133 @@ async function postUsageRequest(body, { signal, fetchImpl = fetch, ioBaseUrl = r
     }
 }
 
+/** Most ids the fragment-usage action accepts in one `fragmentIds` request (`MAX_BATCH_FRAGMENT_IDS`). */
+export const USAGE_BATCH_LIMIT = 100;
+
+/** Fragment id -> { request, expiresAt }; one request is shared by every id it was sent for. */
+const usageCache = new Map();
+let usageCacheGeneration = getReferencesCacheGeneration();
+
 /**
- * Fetches usage for one fragment.
+ * Usage for each id, normalised, or null when the request failed.
+ * @param {Array<string>} fragmentIds distinct ids, at most USAGE_BATCH_LIMIT
+ * @param {Object} options postUsageRequest options
+ * @returns {Promise<Object<string, Object>|null>}
+ */
+async function requestUsage(fragmentIds, options) {
+    if (fragmentIds.length === 1) {
+        const [fragmentId] = fragmentIds;
+        const payload = await postUsageRequest({ fragmentId }, options);
+        return payload?.available === true ? { [fragmentId]: parseUsageResponse(payload) } : null;
+    }
+    const payload = await postUsageRequest({ fragmentIds }, options);
+    if (payload?.available !== true || !payload.items) return null;
+    return Object.fromEntries(
+        fragmentIds.map((fragmentId) => [fragmentId, parseUsageResponse({ available: true, ...payload.items[fragmentId] })]),
+    );
+}
+
+function forgetUsageRequest(request) {
+    for (const fragmentId of request.fragmentIds) {
+        if (usageCache.get(fragmentId)?.request === request) usageCache.delete(fragmentId);
+    }
+}
+
+function startUsageRequest(fragmentIds, options, expiresAt) {
+    const request = { fragmentIds, controller: new AbortController(), waiting: 0, settled: false, items: null };
+    request.promise = requestUsage(fragmentIds, { ...options, signal: request.controller.signal }).then((items) => {
+        request.items = items;
+        request.settled = true;
+        if (!items) forgetUsageRequest(request);
+    });
+    for (const fragmentId of fragmentIds) usageCache.set(fragmentId, { request, expiresAt });
+}
+
+/**
+ * The shared request for each id: a live cached one, or a new one. Uncached ids are requested
+ * together, in batches the action accepts. A clear of the references cache clears this one too.
+ * @returns {Map<string, Object>} fragment id -> request
+ */
+function getUsageRequests(fragmentIds, options) {
+    const generation = getReferencesCacheGeneration();
+    if (generation !== usageCacheGeneration) {
+        usageCache.clear();
+        usageCacheGeneration = generation;
+    }
+    const now = Date.now();
+    for (const [fragmentId, entry] of usageCache) {
+        if (entry.request.settled && entry.expiresAt <= now) usageCache.delete(fragmentId);
+    }
+    const uncached = [...new Set(fragmentIds)].filter((fragmentId) => !(usageCache.get(fragmentId)?.expiresAt > now));
+    for (let start = 0; start < uncached.length; start += USAGE_BATCH_LIMIT) {
+        startUsageRequest(uncached.slice(start, start + USAGE_BATCH_LIMIT), options, now + REFERENCES_CACHE_TTL_MS);
+    }
+    return new Map(fragmentIds.map((fragmentId) => [fragmentId, usageCache.get(fragmentId).request]));
+}
+
+/**
+ * Waits for the shared requests covering `fragmentIds`. `signal` only stops this caller waiting; a
+ * request is aborted once every caller waiting on it has stopped.
+ * @returns {Promise<Map<string, Object>|null>} fragment id -> settled request, or null once aborted
+ */
+async function waitForUsage(fragmentIds, { signal, ...options }) {
+    if (signal?.aborted) return null;
+    const requestsById = getUsageRequests(fragmentIds, options);
+    const requests = new Set(requestsById.values());
+    for (const request of requests) request.waiting += 1;
+    let waiting = true;
+    let resolveStopped;
+    const stopped = new Promise((resolve) => {
+        resolveStopped = resolve;
+    });
+    const stopWaiting = () => {
+        if (!waiting) return;
+        waiting = false;
+        signal?.removeEventListener('abort', stopWaiting);
+        resolveStopped(false);
+        for (const request of requests) {
+            request.waiting -= 1;
+            if (!request.waiting && !request.settled) {
+                request.controller.abort(signal?.reason);
+                forgetUsageRequest(request);
+            }
+        }
+    };
+    signal?.addEventListener('abort', stopWaiting, { once: true });
+    try {
+        const done = Promise.all(Array.from(requests, (request) => request.promise)).then(() => true);
+        return (await Promise.race([done, stopped])) ? requestsById : null;
+    } finally {
+        stopWaiting();
+    }
+}
+
+/**
+ * Fetches usage for one fragment. The lookup is shared by fragment id for `REFERENCES_CACHE_TTL_MS`
+ * with `fetchFragmentsUsage`, so the related pages box and the delete dialog request it once.
  * @param {string} fragmentId fragment id
  * @param {{ signal?: AbortSignal, fetchImpl?: typeof fetch, ioBaseUrl?: string, token?: string }} [options]
  * @returns {Promise<{ available: boolean, updatedAt?: string|null, pages?: Array }>}
  */
 export async function fetchFragmentUsage(fragmentId, options = {}) {
     if (!fragmentId) return { available: false };
-    return parseUsageResponse(await postUsageRequest({ fragmentId }, options));
+    const requestsById = await waitForUsage([fragmentId], options);
+    return requestsById?.get(fragmentId).items?.[fragmentId] ?? { available: false };
 }
 
 /**
- * Fetches usage for several fragments in one request.
- * @param {Array<string>} fragmentIds fragment ids, at most 100
+ * Fetches usage for several fragments, reusing cached lookups and requesting the rest in batches of
+ * at most USAGE_BATCH_LIMIT ids.
+ * @param {Array<string>} fragmentIds fragment ids
  * @param {{ signal?: AbortSignal, fetchImpl?: typeof fetch, ioBaseUrl?: string, token?: string }} [options]
  * @returns {Promise<{ available: boolean, items?: Object<string, { updatedAt: string|null, pages: Array }> }>}
  */
 export async function fetchFragmentsUsage(fragmentIds, options = {}) {
     if (!fragmentIds.length) return { available: false };
-    const payload = await postUsageRequest({ fragmentIds }, options);
-    if (payload?.available !== true || !payload.items) return { available: false };
+    const requestsById = await waitForUsage(fragmentIds, options);
+    if (!requestsById || [...requestsById.values()].some((request) => !request.items)) return { available: false };
     const items = Object.fromEntries(
-        fragmentIds.map((fragmentId) => [fragmentId, parseUsageResponse({ available: true, ...payload.items[fragmentId] })]),
+        Array.from(requestsById, ([fragmentId, request]) => [fragmentId, request.items[fragmentId]]),
     );
     return { available: true, items };
 }

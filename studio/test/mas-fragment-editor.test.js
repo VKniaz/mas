@@ -24,18 +24,22 @@ import Events from '../src/events.js';
 import { extractLocaleFromPath } from '../src/utils.js';
 import { nothing, render } from 'lit';
 import { makeSearchStub } from './helpers/aem-tag-fetch.js';
-import { clearReferencesCache } from '../src/references/references-repository.js';
+import {
+    clearReferencesCache,
+    getReferencesCacheGeneration,
+    REFERENCES_CACHE_TTL_MS,
+} from '../src/references/references-repository.js';
 
 describe('MasFragmentEditor', () => {
     let sandbox;
 
     beforeEach(() => {
-        clearReferencesCache();
         sandbox = sinon.createSandbox();
         Store.page.value = PAGE_NAMES.FRAGMENT_EDITOR;
     });
 
     afterEach(() => {
+        clearReferencesCache();
         sandbox.restore();
     });
 
@@ -407,7 +411,7 @@ describe('MasFragmentEditor', () => {
 
         afterEach(async () => {
             el.cancelDelete();
-            await el.deleteImpactLoad;
+            await el.deleteImpactPromise;
             el.remove();
             disposePreviewStore(Store.fragments.inEdit.get());
             Store.fragments.list.data.get().forEach((store) => disposePreviewStore(store));
@@ -1609,7 +1613,7 @@ describe('MasFragmentEditor', () => {
 
         afterEach(async () => {
             el.cancelDelete();
-            await el.deleteImpactLoad;
+            await el.deleteImpactPromise;
             Store.profile.set(originalProfile);
             Store.users.set(originalUsers);
         });
@@ -2038,7 +2042,7 @@ describe('MasFragmentEditor', () => {
 
                 el.cancelDelete();
                 pendingLookup.resolve({ items: [] });
-                await el.deleteImpactLoad;
+                await el.deleteImpactPromise;
 
                 expect(abortController.signal.aborted).to.be.true;
                 expect(el.deleteImpact).to.be.null;
@@ -2053,7 +2057,7 @@ describe('MasFragmentEditor', () => {
 
                 await el.initFragment();
                 pendingLookup.resolve({ items: [] });
-                await el.deleteImpactLoad;
+                await el.deleteImpactPromise;
 
                 expect(abortController.signal.aborted).to.be.true;
                 expect(el.showDeleteDialog).to.be.false;
@@ -2062,15 +2066,23 @@ describe('MasFragmentEditor', () => {
             });
 
             describe('prefetch', () => {
+                let connected;
+
+                beforeEach(() => {
+                    connected = true;
+                    sandbox.stub(el, 'isConnected').get(() => connected);
+                });
+
                 it('starts the load on hover without opening the dialog, and the dialog reuses it', async () => {
-                    await el.prefetchDeleteImpact();
+                    el.prefetchDeleteImpact();
                     await waitUntil(() => getReferencedByFragmentId.called);
 
                     expect(el.showDeleteDialog).to.be.false;
                     expect(el.deleteImpact).to.be.null;
 
-                    await el.prefetchDeleteImpact();
+                    const prefetch = el.prefetchDeleteImpact();
                     pendingLookup.resolve({ items: [] });
+                    await prefetch;
                     await el.deleteFragment();
                     await waitUntil(() => !el.deleteImpactLoading);
 
@@ -2081,8 +2093,6 @@ describe('MasFragmentEditor', () => {
                 it('shows a prefetched result at once when the dialog opens', async () => {
                     pendingLookup.resolve({ items: [] });
                     await el.prefetchDeleteImpact();
-                    await waitUntil(() => getReferencedByFragmentId.called);
-                    await new Promise((resolve) => setTimeout(resolve, 50));
 
                     await el.deleteFragment();
 
@@ -2092,7 +2102,7 @@ describe('MasFragmentEditor', () => {
                 });
 
                 it('aborts the prefetch when the fragment switches', async () => {
-                    await el.prefetchDeleteImpact();
+                    el.prefetchDeleteImpact();
                     await waitUntil(() => getReferencedByFragmentId.called);
                     const { abortController } = getReferencedByFragmentId.firstCall.args[1];
                     sandbox.stub(el, 'fragmentId').get(() => null);
@@ -2112,22 +2122,83 @@ describe('MasFragmentEditor', () => {
                     expect(getReferencedByFragmentId.called).to.be.false;
                 });
 
-                it('looks the references up again after a save', async () => {
-                    const fragment = new Fragment({ id: 'card-id', path: '/content/dam/mas/sandbox/en_US/card', fields: [] });
-                    el.inEdit.value = new FragmentStore(fragment);
-                    mockRepo.saveFragment = sandbox.stub().callsFake(async (store) => store.get());
+                it('looks the references up again once a save or delete clears the references cache', async () => {
                     pendingLookup.resolve({ items: [] });
                     await el.prefetchDeleteImpact();
-                    await waitUntil(() => getReferencedByFragmentId.called);
-                    await new Promise((resolve) => setTimeout(resolve, 50));
 
-                    await el.saveFragment();
+                    clearReferencesCache();
                     await el.deleteFragment();
                     await waitUntil(() => !el.deleteImpactLoading);
 
-                    expect(mockRepo.saveFragment.called).to.be.true;
                     expect(getReferencedByFragmentId.callCount).to.equal(2);
                 });
+
+                it('looks the references up again when the prefetch failed', async () => {
+                    pendingLookup.reject(new Error('500'));
+                    await el.prefetchDeleteImpact();
+                    getReferencedByFragmentId.resolves({ items: [] });
+
+                    await el.deleteFragment();
+                    await waitUntil(() => !el.deleteImpactLoading);
+
+                    expect(getReferencedByFragmentId.callCount).to.equal(2);
+                    expect(el.deleteImpact.failedTargets).to.deep.equal([]);
+                });
+
+                it('looks the references up again once the prefetch is older than the cache TTL', async () => {
+                    pendingLookup.resolve({ items: [] });
+                    await el.prefetchDeleteImpact();
+                    const now = Date.now();
+                    sandbox.stub(Date, 'now').returns(now + REFERENCES_CACHE_TTL_MS + 1);
+
+                    await el.deleteFragment();
+                    await waitUntil(() => !el.deleteImpactLoading);
+
+                    expect(getReferencedByFragmentId.callCount).to.equal(2);
+                });
+
+                it('checks the new variations when they changed since the prefetch', async () => {
+                    pendingLookup.resolve({ items: [] });
+                    await el.prefetchDeleteImpact();
+                    const variationPath = '/content/dam/mas/sandbox/en_CA/card';
+                    const fragment = new Fragment({
+                        id: 'card-id',
+                        path: '/content/dam/mas/sandbox/en_US/card',
+                        fields: [{ name: 'variations', values: [variationPath] }],
+                        references: [{ id: 'variation-id', path: variationPath }],
+                    });
+                    el.inEdit.value = { get: () => fragment };
+                    getReferencedByFragmentId.withArgs('variation-id').resolves({ items: [] });
+
+                    await el.deleteFragment();
+                    await waitUntil(() => !el.deleteImpactLoading);
+
+                    expect(getReferencedByFragmentId.calledWith('variation-id')).to.be.true;
+                    expect(el.deleteImpact).to.include({ checked: 2, total: 2 });
+                });
+
+                it('does not start a load once the editor is disconnected', async () => {
+                    const prefetch = el.prefetchDeleteImpact();
+                    connected = false;
+                    await prefetch;
+                    await new Promise((resolve) => setTimeout(resolve));
+
+                    expect(getReferencedByFragmentId.called).to.be.false;
+                });
+            });
+
+            it('clears the references cache once the delete is confirmed', async () => {
+                pendingLookup.resolve({ items: [] });
+                await el.deleteFragment();
+                await waitUntil(() => !el.deleteImpactLoading);
+                sandbox.stub(router, 'navigateToPage').returns(async () => {});
+                const generation = getReferencesCacheGeneration();
+
+                await el.confirmDelete();
+
+                expect(mockRepo.deleteFragmentWithVariations.called).to.be.true;
+                expect(getReferencesCacheGeneration()).to.be.greaterThan(generation);
+                expect(el.deleteImpact).to.be.null;
             });
 
             it('enables Delete after a failed lookup', async () => {
@@ -2182,7 +2253,7 @@ describe('MasFragmentEditor', () => {
 
                     await el.deleteFragment();
                     el.cancelDelete();
-                    await el.deleteImpactLoad;
+                    await el.deleteImpactPromise;
 
                     expect(getReferencedByFragmentId.called).to.be.false;
                     expect(el.deleteImpact).to.be.null;
@@ -2198,7 +2269,7 @@ describe('MasFragmentEditor', () => {
                 });
 
                 await el.deleteFragment();
-                await el.deleteImpactLoad;
+                await el.deleteImpactPromise;
 
                 expect(el.deleteImpactLoading).to.be.false;
                 expect(el.deleteImpact.failedTargets).to.deep.equal(['/content/dam/mas/sandbox/en_US/card']);
@@ -2399,7 +2470,7 @@ describe('MasFragmentEditor', () => {
             await el.deleteFragment();
             expect(el.showDeleteDialog).to.be.true;
             el.cancelDelete();
-            await el.deleteImpactLoad;
+            await el.deleteImpactPromise;
             expect(el.showDeleteDialog).to.be.false;
         });
 

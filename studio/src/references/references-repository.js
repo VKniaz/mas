@@ -24,8 +24,8 @@ export const REFERENCED_BY_PAGE_LIMIT = 50;
 export const REFERENCED_BY_MAX_PAGES = 20;
 
 /**
- * How long a fragment's `referencedBy` lookup is reused across the details panel, the delete
- * dialog and its prefetch. Saves and deletes clear it sooner, since they can change any referrer.
+ * How long a fragment's `referencedBy` and live usage lookups are reused across the details panel, the
+ * delete dialog and its prefetch. Saves and deletes clear them sooner, since they can change any referrer.
  */
 export const REFERENCES_CACHE_TTL_MS = 60_000;
 
@@ -33,10 +33,26 @@ const MAS_CONTENT_ROOT = '/content/dam/mas';
 
 /** Fragment id -> { promise, controller, waiting, settled, expiresAt }. */
 const referencingItemsCache = new Map();
+let referencesCacheGeneration = 0;
 
 /** Forgets every cached lookup; in-flight ones still settle for the callers already waiting. */
 export function clearReferencesCache() {
     referencingItemsCache.clear();
+    referencesCacheGeneration += 1;
+}
+
+/** Changes on every clear, so results memoized from an earlier generation can be recognised as stale. */
+export function getReferencesCacheGeneration() {
+    return referencesCacheGeneration;
+}
+
+export function hasDeleteImpactFailures(impact) {
+    return Boolean(
+        impact?.failedTargets?.length ||
+            impact?.promotionLookupFailed ||
+            impact?.parentLookupFailed ||
+            impact?.usage?.available === false,
+    );
 }
 
 /**
@@ -355,14 +371,18 @@ export function getFragmentTokens(fragment) {
  * controller, so one caller giving up does not fail the others waiting on it.
  */
 function getReferencingItemsLookup(aem, fragment) {
+    const now = Date.now();
+    for (const [id, entry] of referencingItemsCache) {
+        if (entry.settled && entry.expiresAt <= now) referencingItemsCache.delete(id);
+    }
     const cached = referencingItemsCache.get(fragment.id);
-    if (cached && cached.expiresAt > Date.now()) return cached;
+    if (cached && cached.expiresAt > now) return cached;
     const fragmentTokens = getFragmentTokens(fragment);
     const lookup = {
         controller: new AbortController(),
         waiting: 0,
         settled: false,
-        expiresAt: Date.now() + REFERENCES_CACHE_TTL_MS,
+        expiresAt: now + REFERENCES_CACHE_TTL_MS,
     };
     lookup.promise = fetchAllReferencingItems(aem, fragment.id, { abortController: lookup.controller })
         .then((items) => items.filter((item) => !isExcludedReference(item, fragmentTokens)))

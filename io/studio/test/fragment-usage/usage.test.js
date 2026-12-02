@@ -244,20 +244,20 @@ describe('fragment-usage usage action', () => {
             expect(readUsage).to.have.callCount(100);
         });
 
-        [
+        for (const [label, fragmentIds] of [
             ['an empty list', []],
             ['101 ids', Array.from({ length: 101 }, (_, index) => uuid(index))],
             ['a non-uuid', [VALID_ID, 'abc']],
             ['a nested list', [[VALID_ID]]],
             ['a string', VALID_ID],
-        ].forEach(([label, fragmentIds]) => {
+        ]) {
             it(`rejects ${label}`, async () => {
                 const { action, readUsage } = loadAction();
                 const response = await action.main({ ...INPUTS, fragmentIds, __ow_headers: AUTH });
                 expect(response.statusCode).to.equal(400);
                 expect(readUsage).to.not.have.been.called;
             });
-        });
+        }
 
         it('rejects a batch without a token', async () => {
             const { action, readUsage } = loadAction();

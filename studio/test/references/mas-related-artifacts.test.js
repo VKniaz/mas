@@ -62,7 +62,6 @@ describe('mas-related-artifacts', function () {
     };
 
     beforeEach(() => {
-        clearReferencesCache();
         sandbox = sinon.createSandbox();
         getReferencedByFragmentId = sandbox.stub().resolves({ items: [] });
         repository = {
@@ -72,6 +71,7 @@ describe('mas-related-artifacts', function () {
     });
 
     afterEach(async () => {
+        clearReferencesCache();
         sandbox.restore();
         // A modal left open makes the rest of the page inert for the next test.
         const overlay = dialogOf(document.querySelector('mas-related-artifacts'))?.shadowRoot.querySelector('sp-overlay');

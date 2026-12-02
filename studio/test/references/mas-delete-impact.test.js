@@ -337,6 +337,20 @@ describe('mas-delete-impact', () => {
             );
         });
 
+        it('names same-URL page links apart by locale', async () => {
+            const el = await mount({
+                value: impact([], { usage: usage([page('plans', 5), page('plans', 3, { locale: 'fr_FR' })]) }),
+            });
+
+            const labels = [...el.shadowRoot.querySelectorAll('.live-pages a.impact-row-link')].map((a) =>
+                a.getAttribute('aria-label'),
+            );
+            expect(labels).to.deep.equal([
+                'www.adobe.com/plans, en_US (opens in new tab)',
+                'www.adobe.com/plans, fr_FR (opens in new tab)',
+            ]);
+        });
+
         it('counts the live pages in the summary', async () => {
             const el = await mount({ value: impact([], { usage: usage([page('a', 3), page('b', 1)]) }) });
 

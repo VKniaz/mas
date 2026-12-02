@@ -40,7 +40,6 @@ describe('loadDeleteImpact', () => {
     const bucket = (impact, key) => impact.buckets.find((b) => b.key === key);
 
     beforeEach(() => {
-        clearReferencesCache();
         sandbox = sinon.createSandbox();
         sandbox.stub(console, 'error');
         byId = {};
@@ -64,6 +63,7 @@ describe('loadDeleteImpact', () => {
     });
 
     afterEach(() => {
+        clearReferencesCache();
         sandbox.restore();
     });
 
@@ -459,7 +459,7 @@ describe('loadDeleteImpact', () => {
                 available: true,
                 updatedAt: '2026-12-01T11:00:00.000Z',
                 pages: [
-                    { ...page('https://www.adobe.com/plans', 40, 'LATAM/Americas'), via: [] },
+                    { ...page('https://www.adobe.com/plans', 40, 'Global'), via: [] },
                     { ...page('https://www.adobe.com/ie', 7, 'EMEA', 'en_IE'), via: [EN_IE_PATH] },
                     { ...page('https://www.adobe.com/ca', 5), via: [EN_CA_PATH] },
                 ],
@@ -492,6 +492,26 @@ describe('loadDeleteImpact', () => {
             expect(impact.usage).to.deep.equal({ available: false });
         });
 
+        it('requests live pages without waiting for the reference lookups', async () => {
+            let answerUsage;
+            const usageRequested = new Promise((resolve) => {
+                answerUsage = resolve;
+            });
+            fragments.getReferencedByFragmentId.callsFake(async () => {
+                await usageRequested;
+                return { items: [] };
+            });
+            const fetchUsage = sandbox.stub().callsFake(async () => {
+                answerUsage();
+                return { available: true, items: { 'card-id': usageOf([]), 'ca-id': usageOf([]), 'ie-id': usageOf([]) } };
+            });
+
+            const impact = await load([EN_CA_PATH, EN_IE_PATH], { fetchUsage, timeoutMs: 200 });
+
+            expect(fetchUsage.firstCall.args[0]).to.have.members(['card-id', 'ca-id', 'ie-id']);
+            expect(impact.failedTargets).to.deep.equal([]);
+        });
+
         it('lists a page requested through several variations once, via each of them', () => {
             const { pages } = mergeUsagePages([
                 { path: EN_CA_PATH, usage: usageOf([page('https://www.adobe.com/a', 2)]) },
@@ -503,6 +523,33 @@ describe('loadDeleteImpact', () => {
                 { ...page('https://www.adobe.com/a', 5), via: [EN_CA_PATH, EN_IE_PATH] },
                 { ...page('https://www.adobe.com/a', 1, 'Global', 'fr_FR'), via: [] },
             ]);
+        });
+
+        it('lists via in path order whatever order the targets arrive in', () => {
+            const { pages } = mergeUsagePages([
+                { path: EN_IE_PATH, usage: usageOf([page('https://www.adobe.com/a', 3)]) },
+                { path: EN_CA_PATH, usage: usageOf([page('https://www.adobe.com/a', 3)]) },
+            ]);
+
+            expect(pages[0].via).to.deep.equal([EN_CA_PATH, EN_IE_PATH]);
+        });
+
+        it('files a merged page under Global when no region dominates its summed requests', () => {
+            const { pages } = mergeUsagePages([
+                { path: EN_CA_PATH, usage: usageOf([page('https://www.adobe.com/a', 30, 'EMEA')]) },
+                { path: EN_IE_PATH, usage: usageOf([page('https://www.adobe.com/a', 25, 'APAC')]) },
+            ]);
+
+            expect(pages[0]).to.include({ requests: 55, region: 'Global' });
+        });
+
+        it('keeps the region of a merged page that every target files under it', () => {
+            const { pages } = mergeUsagePages([
+                { path: EN_CA_PATH, usage: usageOf([page('https://www.adobe.com/a', 30, 'EMEA')]) },
+                { path: EN_IE_PATH, usage: usageOf([page('https://www.adobe.com/a', 25, 'EMEA')]) },
+            ]);
+
+            expect(pages[0]).to.include({ requests: 55, region: 'EMEA' });
         });
     });
 

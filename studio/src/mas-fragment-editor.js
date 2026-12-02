@@ -20,7 +20,12 @@ import router from './router.js';
 import './references/mas-related-artifacts.js';
 import './references/mas-related-pages.js';
 import { canFetchFragmentUsage } from './references/usage-repository.js';
-import { clearReferencesCache, REFERENCES_CACHE_TTL_MS } from './references/references-repository.js';
+import {
+    clearReferencesCache,
+    getReferencesCacheGeneration,
+    hasDeleteImpactFailures,
+    REFERENCES_CACHE_TTL_MS,
+} from './references/references-repository.js';
 import { migrateLegacyVariant, normalizeVariantName, VARIANTS } from './editors/variant-picker.js';
 import { isGeoTag, getPromoVariationPersonalizationTagLabels } from './editors/variation-utils.js';
 import {
@@ -745,7 +750,7 @@ export default class MasFragmentEditor extends LitElement {
         this.variationsToDelete = [];
         this.deleteImpact = null;
         this.deleteImpactLoading = false;
-        this.deleteImpactLoad = null;
+        this.deleteImpactPromise = null;
         this.initState = MasFragmentEditor.INIT_STATE.IDLE;
         this.groupedVariationOrphanMessage = null;
         this.promotionGeoOptions = [];
@@ -1710,35 +1715,31 @@ export default class MasFragmentEditor extends LitElement {
             return;
         }
         const load = this.#startDeleteImpactLoad(isVariation, this.variationsToDelete);
-        this.deleteImpactLoad = load.promise;
+        this.deleteImpactPromise = load.promise;
         this.showDeleteDialog = true;
         this.deleteImpact = load.impact;
         this.deleteImpactLoading = load.loading;
     }
 
-    /**
-     * Starts checking what deleting the open fragment affects before the author clicks Delete, so
-     * the dialog opens with results. Called on hover or focus of Delete; the dialog reuses the load.
-     */
+    /** Called on hover or focus of Delete, so the dialog opens with results. Resolves once the load settles. */
     async prefetchDeleteImpact() {
         if (!this.fragment || this.showDeleteDialog || !this.canDeleteFragment) return;
         const fragment = this.fragment;
         const isVariation = this.editorContextStore.isVariation(fragment.id);
         const variationsToDelete = await this.#resolveVariationsToDelete(isVariation).catch(() => null);
-        if (!variationsToDelete || this.showDeleteDialog || this.fragment !== fragment) return;
-        this.#startDeleteImpactLoad(isVariation, variationsToDelete);
+        if (!variationsToDelete || !this.isConnected || this.showDeleteDialog || this.fragment !== fragment) return;
+        return this.#startDeleteImpactLoad(isVariation, variationsToDelete).promise;
     }
 
-    /**
-     * The load for the open fragment and these variations: the running or recent one when it
-     * matches, so a prefetch is reused, otherwise a new one that supersedes it.
-     * @param {boolean} isVariation
-     * @param {string[]} variationsToDelete
-     */
+    /** Reuses a running or recent matching load (e.g. a prefetch) unless it failed or a save or delete made it stale. */
     #startDeleteImpactLoad(isVariation, variationsToDelete) {
-        const key = [this.fragment.id, isVariation, ...variationsToDelete].join('|');
+        const key = [getReferencesCacheGeneration(), this.fragment.id, isVariation, ...variationsToDelete].join('|');
         const current = this.#deleteImpactLoad;
-        if (current?.key === key && Date.now() - current.startedAt < REFERENCES_CACHE_TTL_MS) return current;
+        const reusable =
+            current?.key === key &&
+            Date.now() - current.startedAt < REFERENCES_CACHE_TTL_MS &&
+            (current.loading || !hasDeleteImpactFailures(current.impact));
+        if (reusable) return current;
         current?.abortController.abort();
         const load = {
             key,
@@ -1752,7 +1753,6 @@ export default class MasFragmentEditor extends LitElement {
         return load;
     }
 
-    /** Records a load's progress, and shows it while it is the one the open dialog belongs to. */
     #updateDeleteImpact(load, changes) {
         Object.assign(load, changes);
         if (this.#deleteImpactLoad !== load || !this.showDeleteDialog) return;
@@ -1760,13 +1760,6 @@ export default class MasFragmentEditor extends LitElement {
         this.deleteImpactLoading = load.loading;
     }
 
-    /**
-     * Loads what deleting the open fragment takes with it, for the delete dialog. A newer load or a
-     * reset supersedes it, so a stale result never reaches the dialog.
-     * @param {Object} load
-     * @param {boolean} isVariation
-     * @param {string[]} variationsToDelete
-     */
     async #loadDeleteImpact(load, isVariation, variationsToDelete) {
         const { abortController } = load;
         const fragment = this.fragment;
@@ -1979,11 +1972,7 @@ export default class MasFragmentEditor extends LitElement {
                 withToast: !dirtyCardFragmentStores.length,
                 refetchEtag: false,
             });
-            if (savedFragment) {
-                clearReferencesCache();
-                this.#resetDeleteImpact();
-                this.fragmentSaveCount += 1;
-            }
+            if (savedFragment) this.fragmentSaveCount += 1;
             if (dirtyCardFragmentStores.length && savedFragment) {
                 showToast('Fragment successfully saved.', 'positive');
             }
