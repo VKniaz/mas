@@ -1,28 +1,66 @@
 import { LitElement, html, nothing } from 'lit';
+import { repeat } from 'lit/directives/repeat.js';
 import { styles } from './mas-delete-impact.css.js';
-import { COLLECTION_MODEL_PATH, ROOT_PATH } from '../constants.js';
-import { classifyVariationsToDelete, extractLocaleFromPath } from '../utils.js';
-import { getPromoNameFromPromoVariationPath, isPromoVariationPath } from '../promotions/promotion-model.js';
-import { hasDeleteImpactFailures } from './references-repository.js';
+import { COLLECTION_MODEL_PATH } from '../constants.js';
+import { buildCardsDeepLink, classifyVariationsToDelete, extractLocaleFromPath, hasNonEmptyCompareChart } from '../utils.js';
+import { getPromoNameFromPromoVariationPath } from '../promotions/promotion-model.js';
+import { ARTIFACT_TYPE_KEYS, REFERENCE_TYPES, hasDeleteImpactFailures, parsePathTokens } from './references-repository.js';
+import { pznTagsValue } from '../editors/variation-utils.js';
+import { getCachedTagTitle } from '../aem/tag-cache.js';
 
-const ROW_CAP = 5;
-
-const VARIATION_GROUPS = [
+const VARIATION_TYPES = [
     { key: 'locale', label: 'Locale' },
     { key: 'grouped', label: 'Grouped' },
     { key: 'promo', label: 'Promo' },
     { key: 'other', label: 'Other' },
 ];
 
-const BUCKET_LABELS = {
-    promoProjects: 'Promo projects',
-    bulkPublishProjects: 'Bulk publish projects',
-    localizationProjects: 'Translation projects',
+const VARIATIONS_TAB = 'variations';
+
+const VARIATION_COLUMNS = ['Variation', 'Type'];
+
+const LIVE_PAGES_TAB = 'livePages';
+
+const LIVE_PAGE_COLUMNS = ['Page', 'Locale', 'Region', 'Requests'];
+
+const TAB_LABELS = {
+    collections: 'Collections',
+    cards: 'Cards',
+    promoProjects: 'Promo Projects',
+    bulkPublishProjects: 'Bulk Publish Projects',
+    localizationProjects: 'Translation Projects',
+    other: 'Other',
 };
+
+const LOCALE_GROUPED_KEYS = new Set(REFERENCE_TYPES.filter(({ grouping }) => grouping === 'locale').map(({ key }) => key));
+
+const usedInColumns = (key) => (LOCALE_GROUPED_KEYS.has(key) ? ['Used in', 'Locales'] : ['Used in']);
+
+const ITEM_NOUNS = {
+    collections: 'collection',
+    cards: 'card',
+    promoProjects: 'promo project',
+    bulkPublishProjects: 'bulk publish project',
+    localizationProjects: 'translation project',
+    other: 'other Studio item',
+};
+
+const LIST_FORMAT = new Intl.ListFormat('en', { type: 'conjunction' });
 
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
 const lastSegment = (path) => path.split('/').pop();
+
+const PROMO_NAME_QUALIFIERS = [
+    ({ parsedLocale }) => parsedLocale,
+    ({ parsedLocale, fragmentPath }) => `${parsedLocale}/${fragmentPath.split('/').slice(2).join('/')}`,
+];
+
+const withDuplicateNames = (rows) => {
+    const counts = new Map();
+    for (const { name } of rows) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return rows.filter(({ name }) => counts.get(name) > 1);
+};
 
 /**
  * Body of the delete confirmation dialog: what deleting the fragment takes with it. Lists the
@@ -38,13 +76,16 @@ export class MasDeleteImpact extends LitElement {
         impact: { type: Object },
         loading: { type: Boolean },
         isVariation: { type: Boolean },
-        expandedGroups: { state: true },
+        selectedTab: { state: true },
     };
 
-    #referenceTitles = new Map();
-    #variationGroups = [];
+    #referencesByPath = new Map();
+    #variationNames = new Map();
+    #variationRows = [];
+    #usedInTabs = [];
+    #tabs = [];
     #studioItemCount = 0;
-    #livePages = [];
+    #livePageRows = [];
 
     constructor() {
         super();
@@ -52,229 +93,257 @@ export class MasDeleteImpact extends LitElement {
         this.impact = null;
         this.loading = false;
         this.isVariation = false;
-        this.expandedGroups = new Set();
     }
 
     willUpdate(changedProperties) {
-        if (changedProperties.has('fragment')) {
-            this.#referenceTitles = new Map(this.fragment?.references?.map(({ path, title }) => [path, title]));
+        if (this.loading) return;
+        if (['fragment', 'variationsToDelete', 'impact', 'loading'].some((name) => changedProperties.has(name))) {
+            this.#referencesByPath = new Map([
+                ...(this.fragment?.references ?? []).map((reference) => [reference.path, reference]),
+                ...(this.impact?.variationsByPath ?? []),
+            ]);
+            this.#variationRows = this.#classifyVariations();
+            this.#usedInTabs = this.#buildUsedInTabs();
+            this.#studioItemCount = this.#usedInTabs.reduce((count, tab) => count + tab.rows.length, 0);
+            this.#livePageRows = this.#buildLivePageRows();
+            this.#tabs = [
+                {
+                    key: VARIATIONS_TAB,
+                    label: 'Variations',
+                    rows: this.#variationRows,
+                    columns: VARIATION_COLUMNS,
+                    renderRow: this.#renderVariationRow,
+                },
+                ...this.#usedInTabs.map((tab) => ({
+                    ...tab,
+                    columns: usedInColumns(tab.key),
+                    renderRow: this.#renderReferenceRow,
+                })),
+                ...(this.impact?.usage?.available
+                    ? [
+                          {
+                              key: LIVE_PAGES_TAB,
+                              label: 'Live pages',
+                              rows: this.#livePageRows,
+                              columns: LIVE_PAGE_COLUMNS,
+                              renderRow: this.#renderPageRow,
+                          },
+                      ]
+                    : []),
+            ];
+            this.selectedTab = this.#tabs.find((tab) => tab.rows.length)?.key ?? VARIATIONS_TAB;
         }
-        if (changedProperties.has('fragment') || changedProperties.has('variationsToDelete')) {
-            this.expandedGroups = new Set();
-            this.#variationGroups = this.#groupVariations();
-        }
-        if (changedProperties.has('impact')) {
-            this.#studioItemCount = this.#buckets.reduce((count, bucket) => count + bucket.rows.length, 0);
-            this.#livePages = this.impact?.usage?.available ? this.impact.usage.pages : [];
-        }
+    }
+
+    #buildUsedInTabs() {
+        const buckets = new Map((this.impact?.buckets ?? []).map((bucket) => [bucket.key, bucket]));
+        const extraKeys = [...buckets.keys()].filter((key) => !ARTIFACT_TYPE_KEYS.includes(key));
+        return [...ARTIFACT_TYPE_KEYS, ...extraKeys].map((key) => ({
+            key,
+            label: TAB_LABELS[key] ?? buckets.get(key).label,
+            rows: (buckets.get(key)?.rows ?? []).map((row) => ({ ...row, viaLabel: this.#viaLabel(row.via) })),
+        }));
+    }
+
+    #buildLivePageRows() {
+        if (!this.impact?.usage?.available) return [];
+        return this.impact.usage.pages.map((page) => ({
+            ...page,
+            path: `${page.url}#${page.locale}`,
+            viaLabel: this.#viaLabel(page.via),
+        }));
+    }
+
+    #handleTabChange(event) {
+        this.selectedTab = event.target.selected;
     }
 
     get #noun() {
         if (this.isVariation) return 'variation';
+        if (hasNonEmptyCompareChart(this.fragment)) return 'compare chart';
         return this.fragment?.model?.path === COLLECTION_MODEL_PATH ? 'collection' : 'card';
     }
 
-    #groupVariations() {
-        const classified = classifyVariationsToDelete(this.fragment, this.variationsToDelete);
+    #classifyVariations() {
+        const paths = [
+            ...new Set([
+                ...this.variationsToDelete,
+                ...(this.impact?.buckets ?? []).flatMap(({ rows }) => rows.flatMap((row) => row.via ?? [])),
+            ]),
+        ];
+        const classified = classifyVariationsToDelete(this.fragment, paths);
         const classifiedPaths = new Set(Object.values(classified).flat());
-        const groups = { ...classified, other: this.variationsToDelete.filter((path) => !classifiedPaths.has(path)) };
-        return VARIATION_GROUPS.filter(({ key }) => groups[key].length).map(({ key, label }) => ({
-            key: `variations-${key}`,
-            label,
-            rows: groups[key].map((path) => ({ name: this.#variationName(path), path })),
-        }));
+        const groups = { ...classified, other: paths.filter((path) => !classifiedPaths.has(path)) };
+        const rows = VARIATION_TYPES.flatMap(({ key, label }) =>
+            groups[key].map((path) => ({
+                path,
+                key,
+                name: this.#variationName(path, key),
+                type: label,
+                link: this.#variationLink(path),
+            })),
+        );
+        this.#qualifyDuplicatePromoNames(rows.filter(({ key }) => key === 'promo'));
+        this.#variationNames = new Map(rows.map(({ path, name }) => [path, name]));
+        const deletedPaths = new Set(this.variationsToDelete);
+        return rows.filter(({ path }) => deletedPaths.has(path));
     }
 
-    get #buckets() {
-        return this.impact?.buckets ?? [];
+    #qualifyDuplicatePromoNames(promoRows) {
+        const baseNames = new Map(promoRows.map((row) => [row, row.name]));
+        for (const qualifier of PROMO_NAME_QUALIFIERS) {
+            for (const row of withDuplicateNames(promoRows)) {
+                row.name = `${baseNames.get(row)} (${qualifier(parsePathTokens(row.path))})`;
+            }
+        }
     }
 
-    #variationName(path) {
-        if (isPromoVariationPath(path)) return getPromoNameFromPromoVariationPath(path) ?? lastSegment(path);
-        if (classifyVariationsToDelete(this.fragment, [path]).locale.length) return extractLocaleFromPath(path);
-        return this.#referenceTitles.get(path) || lastSegment(path);
+    #variationLink(path) {
+        const variation = this.#referencesByPath.get(path);
+        return buildCardsDeepLink(
+            {
+                id: variation?.id,
+                model: this.fragment?.model,
+                fields: hasNonEmptyCompareChart(variation) ? variation.fields : this.fragment?.fields,
+            },
+            parsePathTokens(path)?.surface,
+        );
+    }
+
+    #groupedTagNames(path) {
+        return pznTagsValue(this.#referencesByPath.get(path))
+            .split(',')
+            .filter(Boolean)
+            .map((tag) => (tag.includes('/country/') ? lastSegment(tag) : (getCachedTagTitle(tag) ?? lastSegment(tag))));
+    }
+
+    #variationName(path, key) {
+        if (key === 'promo') return getPromoNameFromPromoVariationPath(path) ?? lastSegment(path);
+        if (key === 'locale') return extractLocaleFromPath(path);
+        if (key === 'grouped' && this.#referencesByPath.get(path)?.fields) {
+            return this.#groupedTagNames(path).join(', ') || 'Baseline';
+        }
+        return this.#referencesByPath.get(path)?.title || lastSegment(path);
     }
 
     #viaLabel(via) {
         if (!via?.length) return null;
-        const names = [...new Set(via.map((path) => this.#variationName(path)))];
+        const names = [...new Set(via.map((path) => this.#variationNames.get(path)))];
         return `via ${names.join(', ')} variation${names.length === 1 ? '' : 's'}`;
     }
 
-    async #toggleGroup(key) {
-        const expandedGroups = new Set(this.expandedGroups);
-        const expanding = !expandedGroups.has(key);
-        if (expanding) expandedGroups.add(key);
-        else expandedGroups.delete(key);
-        this.expandedGroups = expandedGroups;
-        if (!expanding) return;
-        await this.updateComplete;
-        const firstRevealed = this.shadowRoot.getElementById(`${key}-rows`).children[ROW_CAP];
-        (firstRevealed.querySelector('a') ?? firstRevealed).focus();
-    }
-
-    #renderGroup(group, renderRow, titleId) {
-        const expanded = this.expandedGroups.has(group.key);
-        const rows = expanded ? group.rows : group.rows.slice(0, ROW_CAP);
-        const labelId = group.label ? `${group.key}-label` : titleId;
-        const rowsId = `${group.key}-rows`;
+    get #activeTabTable() {
+        const tab = this.#tabs.find(({ key }) => key === this.selectedTab);
+        if (!tab?.rows.length) return nothing;
+        const { rows, renderRow, columns } = tab;
         return html`
-            <div class="impact-group">
-                ${group.label ? html`<h3 class="impact-group-label" id=${labelId}>${group.label}</h3>` : nothing}
-                <ul class="impact-rows" id=${rowsId} aria-labelledby=${labelId}>
-                    ${rows.map(renderRow)}
-                </ul>
-                ${group.rows.length > ROW_CAP
-                    ? html`<sp-action-button
-                          class="show-all"
-                          quiet
-                          size="s"
-                          aria-controls=${rowsId}
-                          aria-expanded=${String(expanded)}
-                          aria-describedby=${labelId}
-                          @click=${() => this.#toggleGroup(group.key)}
-                      >
-                          ${expanded ? 'Show less' : `Show all ${group.rows.length}`}
-                      </sp-action-button>`
-                    : nothing}
+            <div class="impact-table-frame">
+                <sp-table class="item-table impact-table" size="s">
+                    <sp-table-head>
+                        <sp-table-head-cell class="impact-name-head">${columns[0]}</sp-table-head-cell>
+                        ${columns.slice(1).map((column) => html`<sp-table-head-cell>${column}</sp-table-head-cell>`)}
+                    </sp-table-head>
+                    <sp-table-body>${repeat(rows, (row) => row.path, renderRow)}</sp-table-body>
+                </sp-table>
             </div>
         `;
     }
 
-    #renderSection({ className, icon, title, count, hint, groups, renderRow, footnote }) {
-        const titleId = `${className}-title`;
-        return html`
-            <section class="impact-section ${className}" aria-labelledby=${titleId}>
-                <div class="impact-section-header">
-                    ${icon}
-                    <h2 class="impact-section-title" id=${titleId}>${title}</h2>
-                    <sp-badge class="impact-count" size="s" variant="neutral">${count}</sp-badge>
-                </div>
-                ${hint ? html`<div class="impact-hint">${hint}</div>` : nothing}
-                ${groups.map((group) => this.#renderGroup(group, renderRow, titleId))}
-                ${footnote ? html`<div class="impact-footnote">${footnote}</div>` : nothing}
-            </section>
-        `;
+    #linkTemplate(link, label) {
+        if (!link) return label;
+        return html`<a
+            class="impact-row-link"
+            href=${link}
+            target="_blank"
+            rel="noopener"
+            aria-label="${label} (opens in new tab)"
+        >
+            <span>${label}</span>
+        </a>`;
     }
 
     #renderVariationRow = (row) => html`
-        <li class="impact-row" tabindex="-1">
-            <span class="impact-row-name">${row.name}</span>
-            <span class="impact-row-meta">${row.path.replace(ROOT_PATH, '')}</span>
-        </li>
+        <sp-table-row class="impact-row">
+            <sp-table-cell class="impact-row-name">${this.#linkTemplate(row.link, row.name)}</sp-table-cell>
+            <sp-table-cell class="impact-row-type">${row.type}</sp-table-cell>
+        </sp-table-row>
     `;
 
     #renderReferenceRow = (row) => {
         const title = row.title ?? lastSegment(row.path);
-        const meta = [row.locales?.join(', '), this.#viaLabel(row.via)].filter(Boolean).join(' · ');
+        const via = row.viaLabel;
         return html`
-            <li class="impact-row" tabindex="-1">
-                ${row.link
-                    ? html`<a
-                          class="impact-row-link"
-                          href=${row.link}
-                          target="_blank"
-                          rel="noopener"
-                          aria-label="${title} (opens in new tab)"
-                      >
-                          <span>${title}</span>
-                          <sp-icon-open-in size="s"></sp-icon-open-in>
-                      </a>`
-                    : html`<span class="impact-row-name">${title}</span>`}
-                ${meta ? html`<span class="impact-row-meta">${meta}</span>` : nothing}
-            </li>
+            <sp-table-row class="impact-row">
+                <sp-table-cell class="impact-row-name">
+                    ${this.#linkTemplate(row.link, title)} ${via ? html`<span class="impact-row-via">${via}</span>` : nothing}
+                </sp-table-cell>
+                ${row.locales
+                    ? html`<sp-table-cell class="impact-row-meta">${row.locales.join(', ')}</sp-table-cell>`
+                    : nothing}
+            </sp-table-row>
         `;
     };
 
-    #renderPageRow = (page) => {
-        const label = page.url.replace(/^https?:\/\//, '');
-        const accessibleName = [label, page.locale].filter(Boolean).join(', ');
-        const meta = [page.locale, page.region, `${page.requests.toLocaleString()} req`, this.#viaLabel(page.via)]
-            .filter(Boolean)
-            .join(' · ');
+    #renderPageRow = (row) => {
+        const label = row.url.replace(/^https?:\/\//, '');
         return html`
-            <li class="impact-row" tabindex="-1">
-                <a
-                    class="impact-row-link"
-                    href=${page.url}
-                    target="_blank"
-                    rel="noopener"
-                    aria-label="${accessibleName} (opens in new tab)"
-                >
-                    <span>${label}</span>
-                    <sp-icon-open-in size="s"></sp-icon-open-in>
-                </a>
-                <span class="impact-row-meta">${meta}</span>
-            </li>
+            <sp-table-row class="impact-row">
+                <sp-table-cell class="impact-row-name">
+                    <a
+                        class="impact-row-link"
+                        href=${row.url}
+                        target="_blank"
+                        rel="noopener"
+                        aria-label="${[label, row.locale].filter(Boolean).join(', ')} (opens in new tab)"
+                    >
+                        <span>${label}</span>
+                    </a>
+                    ${row.viaLabel ? html`<span class="impact-row-via">${row.viaLabel}</span>` : nothing}
+                </sp-table-cell>
+                <sp-table-cell class="impact-row-meta">${row.locale}</sp-table-cell>
+                <sp-table-cell class="impact-row-meta">${row.region}</sp-table-cell>
+                <sp-table-cell class="impact-row-meta">${row.requests.toLocaleString()}</sp-table-cell>
+            </sp-table-row>
         `;
     };
 
-    get #variationsSection() {
-        if (!this.variationsToDelete.length) return nothing;
-        return this.#renderSection({
-            className: 'variations',
-            icon: html`<sp-icon-delete size="s"></sp-icon-delete>`,
-            title: 'Variations deleted with it',
-            count: this.variationsToDelete.length,
-            groups: this.#variationGroups,
-            renderRow: this.#renderVariationRow,
-        });
-    }
-
-    get #removedFromSection() {
-        const count = this.#studioItemCount;
-        if (!count) return nothing;
-        return this.#renderSection({
-            className: 'removed-from',
-            icon: html`<sp-icon-table size="s"></sp-icon-table>`,
-            title: 'Removed from',
-            count,
-            hint: `These items will no longer include this ${this.#noun}${this.variationsToDelete.length ? ' or its variations' : ''}.`,
-            groups: this.#buckets.map((bucket) => ({
-                key: `bucket-${bucket.key}`,
-                label: BUCKET_LABELS[bucket.key] ?? bucket.label,
-                rows: bucket.rows,
-            })),
-            renderRow: this.#renderReferenceRow,
-        });
-    }
-
-    get #livePagesSection() {
-        const count = this.#livePages.length;
-        if (!count) return nothing;
+    get #livePagesFootnote() {
+        if (this.selectedTab !== LIVE_PAGES_TAB) return nothing;
         const { updatedAt } = this.impact.usage;
-        return this.#renderSection({
-            className: 'live-pages',
-            icon: html`<sp-icon-globe-grid size="s"></sp-icon-globe-grid>`,
-            title: 'Live pages showing it',
-            count,
-            groups: [{ key: 'live-pages', rows: this.#livePages }],
-            renderRow: this.#renderPageRow,
-            footnote: `From CDN traffic.${updatedAt ? ` Updated ${new Date(updatedAt).toLocaleString()}.` : ''}`,
-        });
+        return html`<div class="impact-footnote">
+            From CDN traffic.${updatedAt ? ` Updated ${new Date(updatedAt).toLocaleString()}.` : ''}
+        </div>`;
     }
 
     get #summary() {
         const noun = this.#noun;
         const variationCount = this.variationsToDelete.length;
         const studioItemCount = this.#studioItemCount;
-        const livePageCount = this.#livePages.length;
-        const parentLink = this.isVariation ? html` Its parent's variation link is removed.` : nothing;
+        const livePageCount = this.#livePageRows.length;
+        const irreversible = html` <span class="irreversible">This can't be undone.</span>`;
         if (!variationCount && !studioItemCount && !livePageCount && !this.#lookupFailed) {
-            return html`<p class="impact-summary">Nothing else uses this ${noun}.${parentLink}</p>`;
+            return html`<p class="impact-summary">Nothing else uses this ${noun}.${irreversible}</p>`;
         }
         return html`<p class="impact-summary">
             This deletes the
             ${noun}${variationCount
                 ? html` and <strong>${plural(variationCount, 'variation')}</strong>`
                 : nothing}${studioItemCount
-                ? html`${variationCount ? ',' : ''} and removes ${variationCount ? 'them' : 'it'} from
-                      <strong>${plural(studioItemCount, 'Studio item')}</strong>`
+                ? html`${variationCount ? ',' : ''} and removes ${variationCount ? 'them' : 'it'} from ${this.#studioItemList}`
                 : nothing}.${livePageCount
                 ? html` <strong>${plural(livePageCount, 'live page')}</strong> showed ${variationCount ? 'them' : 'it'} in the
                       last 7 days.`
-                : nothing}${parentLink}
+                : nothing}${irreversible}
         </p>`;
+    }
+
+    get #studioItemList() {
+        const counts = this.#usedInTabs
+            .filter(({ rows }) => rows.length)
+            .map(({ key, rows }) => plural(rows.length, ITEM_NOUNS[key] ?? 'Studio item'));
+        return LIST_FORMAT.formatToParts(counts).map(({ type, value }) =>
+            type === 'element' ? html`<strong>${value}</strong>` : value,
+        );
     }
 
     get #lookupFailed() {
@@ -308,21 +377,29 @@ export class MasDeleteImpact extends LitElement {
     }
 
     get #details() {
-        const variationsSection = this.#variationsSection;
-        const removedFromSection = this.#removedFromSection;
-        const livePagesSection = this.#livePagesSection;
-        const hasImpact = [variationsSection, removedFromSection, livePagesSection].some((section) => section !== nothing);
-        return html`
-            ${hasImpact
-                ? html`<div class="impact-box" role="region" aria-label="Deletion impact" tabindex="0">
-                      ${variationsSection} ${removedFromSection} ${livePagesSection}
-                  </div>`
-                : nothing}
-            <div class="irreversible">
-                <sp-icon-alert size="s"></sp-icon-alert>
-                <span>This can't be undone.</span>
-            </div>
-        `;
+        if (!this.#tabs.some((tab) => tab.rows.length)) return nothing;
+        return html`<div class="impact-box" role="region" aria-label="Deletion impact" tabindex="0">
+            <sp-tabs
+                class="impact-tabs"
+                quiet
+                compact
+                label="Impact categories"
+                .selected=${this.selectedTab}
+                @change=${this.#handleTabChange}
+            >
+                ${this.#tabs.map(({ key, label, rows }) => {
+                    const tabLabel = rows.length ? `${label} - ${rows.length}` : label;
+                    return html`<sp-tab value=${key} label=${tabLabel} ?disabled=${!rows.length}>${tabLabel}</sp-tab>`;
+                })}
+                ${this.#tabs.map(
+                    ({ key }) =>
+                        html`<sp-tab-panel value=${key}>
+                            ${key === this.selectedTab ? this.#activeTabTable : nothing}
+                        </sp-tab-panel>`,
+                )}
+            </sp-tabs>
+            ${this.#livePagesFootnote}
+        </div>`;
     }
 
     render() {

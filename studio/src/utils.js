@@ -349,14 +349,14 @@ export function buildStudioFolderHref({ surface, query, locale }) {
 }
 
 /**
- * Cards deep link for a merch card or merch-card-collection
- * @param {{ id: string, model?: { path?: string } }} fragment
+ * Content deep link for a merch card, collection or compare chart.
+ * @param {{ id: string, model?: { path?: string }, fields?: Array }} fragment
  * @param {string} [path] surface path
  * @param {string} [page] hash page param
  * @returns {string | null}
  */
 export function buildCardsDeepLink(fragment, path, page = 'content') {
-    const webComponentName = MODEL_WEB_COMPONENT_MAPPING[fragment?.model?.path];
+    const webComponentName = getWebComponentName(fragment);
     if (!webComponentName || !fragment?.id) return null;
     return buildStudioFragmentHref({ webComponentName, fragmentId: fragment.id, page, path });
 }
@@ -614,9 +614,11 @@ export function previewFragmentOnPage(fragment) {
         window.open(url.href, '_blank');
         return;
     }
-    const hostname = fragment?.status === STATUS_PUBLISHED ? 'milo.adobe.com' : 'main--milo--adobecom.aem.page';
+    const isPublished = fragment?.status === STATUS_PUBLISHED;
+    const hostname = isPublished ? 'milo.adobe.com' : 'main--milo--adobecom.aem.page';
+    const previewOn = isPublished ? '&mas.preview=on' : '';
     window.open(
-        `https://${hostname}/merch/mas/preview?fragment-id=${fragment?.id}&content-type=${type}&locale=${locale}`,
+        `https://${hostname}/merch/mas/preview?fragment-id=${fragment?.id}&content-type=${type}&locale=${locale}${previewOn}`,
         '_blank',
     );
 }

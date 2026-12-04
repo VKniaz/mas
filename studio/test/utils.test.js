@@ -56,7 +56,7 @@ describe('previewFragmentOnPage', () => {
     it('keeps published acom cards on Milo', () => {
         previewFragmentOnPage(fragment);
         expect(open.firstCall.args).to.deep.equal([
-            `https://milo.adobe.com/merch/mas/preview?fragment-id=${fragment.id}&content-type=merch-card&locale=en_US`,
+            `https://milo.adobe.com/merch/mas/preview?fragment-id=${fragment.id}&content-type=merch-card&locale=en_US&mas.preview=on`,
             '_blank',
         ]);
     });
@@ -459,6 +459,24 @@ describe('buildCardsDeepLink', () => {
         expect(href).to.include('content-type=merch-card-collection');
         expect(href).to.include(`query=${uuid}`);
     });
+
+    for (const [value, contentType] of [
+        ['<table></table>', 'mas-compare-chart'],
+        ['  ', 'merch-card-collection'],
+    ]) {
+        it(`builds ${contentType} URL for ${value.trim() ? 'populated' : 'empty'} compareChart fields`, () => {
+            const href = buildCardsDeepLink(
+                {
+                    id: uuid,
+                    model: { path: COLLECTION_MODEL_PATH },
+                    fields: [{ name: COMPARE_CHART_FIELD, values: [value] }],
+                },
+                'sandbox',
+            );
+            expect(href).to.include(`content-type=${contentType}`);
+            expect(href).to.include(`query=${uuid}`);
+        });
+    }
 
     it('returns null when fragment id is missing', () => {
         expect(buildCardsDeepLink({ model: { path: CARD_MODEL_PATH } }, 'sandbox', 'content')).to.be.null;

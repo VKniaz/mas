@@ -153,13 +153,15 @@ export function chooseRepresentative(items, openLocale, defaultLocale) {
 }
 
 /**
- * Unions the `via` variation paths of the items behind one row. An item reached directly carries none.
+ * Unions the `via` variation paths of the items behind one row. An item reached directly carries none,
+ * and makes the whole row direct.
  *
  * @param {Array<Object>} items
  * @returns {string[]}
  */
 function collectVia(items) {
-    return [...new Set(items.flatMap((item) => item.via ?? []))];
+    if (items.some((item) => !item.via?.length)) return [];
+    return [...new Set(items.flatMap((item) => item.via))];
 }
 
 /**
@@ -186,10 +188,11 @@ export function groupReferencesByCollection(items, openFragmentTokens, openLocal
     return Array.from(groups.values()).map((groupItems) => {
         const defaultLocale = getDefaultLocaleCode(groupItems[0].surface, openLocale);
         const representative = chooseRepresentative(groupItems, openLocale, defaultLocale);
+        const linkTarget = representative.id ? representative : (groupItems.find((item) => item.id) ?? representative);
         return {
             title: representative.title ?? null,
             path: representative.path,
-            link: buildCardsDeepLink(representative, representative.surface),
+            link: buildCardsDeepLink(linkTarget, representative.surface),
             locales: [...new Set(groupItems.map((item) => item.locale).filter(Boolean))],
             via: collectVia(groupItems),
         };
@@ -211,9 +214,9 @@ export function groupFlatReferences(items, buildLink) {
         byPath.get(item.path).push(item);
     }
     return Array.from(byPath.values()).map((pathItems) => {
-        const [item] = pathItems;
+        const item = pathItems.find(({ id }) => id) ?? pathItems[0];
         return {
-            title: item.title ?? null,
+            title: pathItems.find(({ title }) => title)?.title ?? null,
             path: item.path,
             link: buildLink ? buildLink(item) : null,
             via: collectVia(pathItems),
@@ -344,14 +347,37 @@ export async function fetchAllReferencingItems(aem, fragmentId, { abortControlle
  */
 export async function findPromotionProjectForVariation(fragment, loadPromotionProjects) {
     const promotionTagId = getPromotionTagFromFragment(fragment);
-    if (!promotionTagId || !loadPromotionProjects) return { project: null, failed: false };
+    const { matches, failed } = await findPromotionProjectsByTags(
+        promotionTagId ? [{ tagId: promotionTagId }] : [],
+        loadPromotionProjects,
+    );
+    return { project: matches[0]?.project ?? null, failed };
+}
+
+/**
+ * Matches each `mas:promotion/` tag to its promotion project, loading the projects once. A failed
+ * lookup is reported rather than thrown; once `signal` has aborted it is neither logged nor reported.
+ *
+ * @template {{ tagId: string }} T
+ * @param {T[]} promotionTags
+ * @param {() => Promise<Array<Object>>} [loadPromotionProjects]
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {Promise<{ matches: Array<T & { project: Object }>, failed: boolean }>}
+ */
+export async function findPromotionProjectsByTags(promotionTags, loadPromotionProjects, { signal } = {}) {
+    if (!promotionTags.length || !loadPromotionProjects) return { matches: [], failed: false };
     try {
         const projects = await loadPromotionProjects();
-        const projectId = findPromotionProjectIdByTag(promotionTagId, projects);
-        return { project: projects.find((project) => project.id === projectId) ?? null, failed: false };
+        const matches = promotionTags.flatMap((tag) => {
+            const projectId = findPromotionProjectIdByTag(tag.tagId, projects);
+            const project = projects.find(({ id }) => id === projectId);
+            return project ? [{ ...tag, project }] : [];
+        });
+        return { matches, failed: false };
     } catch (error) {
+        if (signal?.aborted) return { matches: [], failed: false };
         console.error('Failed to resolve the promotion project:', error);
-        return { project: null, failed: true };
+        return { matches: [], failed: true };
     }
 }
 

@@ -2,7 +2,8 @@ import { fixture, html, expect } from '@open-wc/testing';
 import { sendKeys } from '@web/test-runner-commands';
 import '../../src/swc.js';
 import '../../src/references/mas-delete-impact.js';
-import { COLLECTION_MODEL_PATH } from '../../src/constants.js';
+import { CARD_MODEL_PATH, COLLECTION_MODEL_PATH } from '../../src/constants.js';
+import { __tagCacheStores } from '../../src/aem/tag-cache.js';
 
 const ROOT = '/content/dam/mas/acom';
 const card = { id: 'card-id', path: `${ROOT}/en_US/my-card`, references: [] };
@@ -26,101 +27,275 @@ describe('mas-delete-impact', () => {
         );
     const text = (el, selector = ':host') =>
         (selector === ':host' ? el.shadowRoot : el.shadowRoot.querySelector(selector))?.textContent.replace(/\s+/g, ' ').trim();
-    const sections = (el) => [...el.shadowRoot.querySelectorAll('.impact-section')].map((s) => s.classList[1]);
+    const tabs = (el) => [...el.shadowRoot.querySelectorAll('sp-tab')];
+    const enabledTabs = (el) =>
+        tabs(el)
+            .filter((tab) => !tab.disabled)
+            .map((tab) => tab.value);
+    const selectedTab = (el) => el.shadowRoot.querySelector('sp-tabs').selected;
+    const rowTexts = (el) =>
+        [...el.shadowRoot.querySelectorAll('.impact-row')].map((r) => r.textContent.replace(/\s+/g, ' ').trim());
+    const selectTab = async (el, key) => {
+        el.shadowRoot.querySelector(`sp-tab[value="${key}"]`).click();
+        await el.updateComplete;
+    };
+
+    afterEach(() => {
+        __tagCacheStores.data.clear();
+    });
 
     describe('summary', () => {
         it('says nothing else uses a card without impact, and renders no sections', async () => {
             const el = await mount();
 
-            expect(text(el, '.impact-summary')).to.equal('Nothing else uses this card.');
+            expect(text(el, '.impact-summary')).to.equal("Nothing else uses this card. This can't be undone.");
             expect(el.shadowRoot.querySelector('.impact-box')).to.be.null;
         });
 
         it('names a collection by its model', async () => {
             const el = await mount({ fragment: { ...card, model: { path: COLLECTION_MODEL_PATH } } });
 
-            expect(text(el, '.impact-summary')).to.equal('Nothing else uses this collection.');
+            expect(text(el, '.impact-summary')).to.equal("Nothing else uses this collection. This can't be undone.");
         });
 
-        it('counts the variations and the Studio items', async () => {
+        for (const variationsToDelete of [[], [EN_CA_PATH]]) {
+            it(`names a compare chart in the summary with ${variationsToDelete.length} variations`, async () => {
+                const el = await mount({
+                    fragment: {
+                        ...card,
+                        model: { path: COLLECTION_MODEL_PATH },
+                        fields: [{ name: 'compareChart', values: ['<table></table>'] }],
+                    },
+                    variationsToDelete,
+                });
+
+                expect(text(el, '.impact-summary')).to.equal(
+                    variationsToDelete.length
+                        ? "This deletes the compare chart and 1 variation. This can't be undone."
+                        : "Nothing else uses this compare chart. This can't be undone.",
+                );
+            });
+        }
+
+        it('names a compare chart while checking usages', async () => {
+            const el = await mount({
+                fragment: {
+                    ...card,
+                    model: { path: COLLECTION_MODEL_PATH },
+                    fields: [{ name: 'compareChart', values: ['<table></table>'] }],
+                },
+                loading: true,
+            });
+
+            expect(text(el, '.impact-loading')).to.include('Checking usages of the compare chart');
+        });
+
+        it('counts the variations and the Studio items by type', async () => {
             const el = await mount({
                 variationsToDelete: [EN_CA_PATH],
                 value: impact([{ key: 'collections', label: 'Collections', rows: [row('a'), row('b')] }]),
             });
 
             expect(text(el, '.impact-summary')).to.equal(
-                'This deletes the card and 1 variation, and removes them from 2 Studio items.',
+                "This deletes the card and 1 variation, and removes them from 2 collections. This can't be undone.",
             );
             const counts = [...el.shadowRoot.querySelectorAll('.impact-summary strong')].map((s) => s.textContent.trim());
-            expect(counts).to.deep.equal(['1 variation', '2 Studio items']);
-            expect(sections(el)).to.deep.equal(['variations', 'removed-from']);
+            expect(counts).to.deep.equal(['1 variation', '2 collections']);
+            expect(enabledTabs(el)).to.deep.equal(['variations', 'collections']);
         });
 
         it('lists only the variations when no Studio item uses them', async () => {
             const el = await mount({ variationsToDelete: [EN_CA_PATH, PZN_PATH] });
 
-            expect(text(el, '.impact-summary')).to.equal('This deletes the card and 2 variations.');
-            expect(sections(el)).to.deep.equal(['variations']);
+            expect(text(el, '.impact-summary')).to.equal("This deletes the card and 2 variations. This can't be undone.");
+            expect(enabledTabs(el)).to.deep.equal(['variations']);
         });
 
         it('lists only the Studio items when nothing is deleted with the card', async () => {
             const el = await mount({ value: impact([{ key: 'collections', label: 'Collections', rows: [row('a')] }]) });
 
-            expect(text(el, '.impact-summary')).to.equal('This deletes the card and removes it from 1 Studio item.');
-            expect(sections(el)).to.deep.equal(['removed-from']);
+            expect(text(el, '.impact-summary')).to.equal(
+                "This deletes the card and removes it from 1 collection. This can't be undone.",
+            );
+            expect(enabledTabs(el)).to.deep.equal(['collections']);
+        });
+
+        it('lists each type of Studio item in tab order', async () => {
+            const el = await mount({
+                value: impact([
+                    { key: 'localizationProjects', label: 'Translation Project', rows: [row('q4')] },
+                    { key: 'collections', label: 'Collections', rows: [row('a'), row('b')] },
+                    { key: 'promoProjects', label: 'Promo Project', rows: [row('bf')] },
+                ]),
+            });
+
+            expect(text(el, '.impact-summary')).to.equal(
+                "This deletes the card and removes it from 2 collections, 1 promo project, and 1 translation project. This can't be undone.",
+            );
+            const counts = [...el.shadowRoot.querySelectorAll('.impact-summary strong')].map((s) => s.textContent.trim());
+            expect(counts).to.deep.equal(['2 collections', '1 promo project', '1 translation project']);
         });
 
         it('does not claim nothing uses the card when a lookup failed', async () => {
             const el = await mount({ value: impact([], { failedTargets: [card.path] }) });
 
-            expect(text(el, '.impact-summary')).to.equal('This deletes the card.');
+            expect(text(el, '.impact-summary')).to.equal("This deletes the card. This can't be undone.");
         });
 
-        it("adds that the parent's variation link is removed when deleting a variation", async () => {
+        it('summarizes deleting an unused variation', async () => {
             const el = await mount({ fragment: { ...card, path: EN_CA_PATH }, isVariation: true });
 
-            expect(text(el, '.impact-summary')).to.equal(
-                "Nothing else uses this variation. Its parent's variation link is removed.",
-            );
+            expect(text(el, '.impact-summary')).to.equal("Nothing else uses this variation. This can't be undone.");
         });
     });
 
-    it('groups the variations by type, each with its name and path', async () => {
+    it('lists the variations in the Variations tab with their name and type', async () => {
         const el = await mount({ variationsToDelete: [PROMO_PATH, EN_CA_PATH, PZN_PATH] });
 
-        const groups = [...el.shadowRoot.querySelectorAll('.variations .impact-group')].map((group) => ({
-            label: group.querySelector('.impact-group-label').textContent.trim(),
-            rows: [...group.querySelectorAll('.impact-row')].map((r) => r.textContent.replace(/\s+/g, ' ').trim()),
-        }));
-        expect(groups).to.deep.equal([
-            { label: 'Locale', rows: ['en_CA /acom/en_CA/my-card'] },
-            { label: 'Grouped', rows: ['my-card-ua /acom/en_US/pzn/my-card-ua'] },
-            { label: 'Promo', rows: ['black-friday /acom/en_US/promotions/black-friday/my-card'] },
-        ]);
-        expect(text(el, '.variations .impact-count')).to.equal('3');
+        expect(selectedTab(el)).to.equal('variations');
+        const headers = [...el.shadowRoot.querySelectorAll('sp-table-head-cell')].map((cell) => cell.textContent.trim());
+        expect(headers).to.deep.equal(['Variation', 'Type']);
+        expect(rowTexts(el)).to.deep.equal(['en_CA Locale', 'my-card-ua Grouped', 'black-friday Promo']);
     });
 
-    it('names a grouped variation by its reference title', async () => {
+    it('qualifies promo variations of the same promotion by locale, then by path', async () => {
+        const frPromoPath = `${ROOT}/fr_FR/promotions/black-friday/my-card`;
+        const pznPromoPath = `${ROOT}/en_US/promotions/black-friday/pzn/my-card-ua`;
         const el = await mount({
-            fragment: { ...card, references: [{ path: PZN_PATH, title: 'Students' }] },
+            variationsToDelete: [PROMO_PATH, frPromoPath, pznPromoPath],
+            value: impact([
+                { key: 'collections', label: 'Collections', rows: [row('plans', { via: [PROMO_PATH, frPromoPath] })] },
+            ]),
+        });
+
+        expect(rowTexts(el)).to.deep.equal([
+            'black-friday (en_US/my-card) Promo',
+            'black-friday (fr_FR) Promo',
+            'black-friday (en_US/pzn/my-card-ua) Promo',
+        ]);
+        await selectTab(el, 'collections');
+        expect(text(el, '.impact-row-via')).to.equal('via black-friday (en_US/my-card), black-friday (fr_FR) variations');
+    });
+
+    it('links each variation name to the variation in Studio when its id is known', async () => {
+        const el = await mount({
+            fragment: { ...card, model: { path: CARD_MODEL_PATH }, references: [{ id: 'en-ca-id', path: EN_CA_PATH }] },
+            variationsToDelete: [EN_CA_PATH, PZN_PATH],
+        });
+
+        const links = [...el.shadowRoot.querySelectorAll('.impact-row-name a.impact-row-link')];
+        expect(links).to.have.length(1);
+        expect(links[0].textContent.trim()).to.equal('en_CA');
+        const params = new URLSearchParams(new URL(links[0].href).hash.slice(1));
+        expect(params.get('query')).to.equal('en-ca-id');
+        expect(params.get('path')).to.equal('acom');
+    });
+
+    it('updates variation links and grouped names from resolved impact details', async () => {
+        const el = await mount({
+            fragment: { ...card, model: { path: CARD_MODEL_PATH } },
+            variationsToDelete: [PZN_PATH, PROMO_PATH],
+        });
+        el.impact = impact([], {
+            variationsByPath: new Map([
+                [PZN_PATH, { id: 'pzn-id', fields: [{ name: 'pznTags', values: ['mas:pzn/edu'] }] }],
+                [PROMO_PATH, { id: 'promo-id', title: 'Black Friday', fields: [] }],
+            ]),
+        });
+        await el.updateComplete;
+
+        const links = [...el.shadowRoot.querySelectorAll('.impact-row-name a.impact-row-link')];
+        expect(links.map((link) => link.textContent.trim())).to.deep.equal(['edu', 'black-friday']);
+        expect(links.map((link) => new URLSearchParams(new URL(link.href).hash.slice(1)).get('query'))).to.deep.equal([
+            'pzn-id',
+            'promo-id',
+        ]);
+    });
+
+    for (const metadata of ['missing', 'populated', 'inherited']) {
+        it(`links compare chart variations with ${metadata} variation fields`, async () => {
+            const fields = [{ name: 'compareChart', values: ['<table></table>'] }];
+            const el = await mount({
+                fragment: {
+                    ...card,
+                    model: { path: COLLECTION_MODEL_PATH },
+                    fields: metadata === 'populated' ? [] : fields,
+                    references: [
+                        {
+                            id: 'chart-ca',
+                            path: EN_CA_PATH,
+                            ...(metadata === 'missing'
+                                ? {}
+                                : { fields: metadata === 'populated' ? fields : [{ name: 'compareChart', values: [''] }] }),
+                        },
+                    ],
+                },
+                variationsToDelete: [EN_CA_PATH],
+            });
+            const link = el.shadowRoot.querySelector('.impact-row-name a.impact-row-link');
+            const params = new URLSearchParams(new URL(link.href).hash.slice(1));
+
+            expect(params.get('content-type')).to.equal('mas-compare-chart');
+            expect(params.get('query')).to.equal('chart-ca');
+            expect(params.get('path')).to.equal('acom');
+        });
+    }
+
+    const mountGrouped = async (pznTags) => {
+        __tagCacheStores.data.set(
+            '/content/cq:tags/mas',
+            new Map([
+                ['/content/cq:tags/mas/pzn/edu', { title: 'Students' }],
+                ['/content/cq:tags/mas/pzn/country/ua', { title: 'Ukraine' }],
+            ]),
+        );
+        const el = await mount({
+            fragment: {
+                ...card,
+                model: { path: CARD_MODEL_PATH },
+                references: [{ id: 'pzn-id', path: PZN_PATH, fields: [{ name: 'pznTags', values: pznTags }] }],
+            },
+            variationsToDelete: [PZN_PATH],
+        });
+        return el.shadowRoot.querySelector('.impact-row-name a.impact-row-link');
+    };
+
+    it('names a grouped variation by its country codes and tag titles as plain text, falling back to the tag name, in one link', async () => {
+        const link = await mountGrouped(['mas:pzn/country/ua', 'mas:pzn/edu', 'mas:pzn/team']);
+
+        expect(link.querySelector('sp-tags')).to.be.null;
+        expect(link.textContent.trim()).to.equal('ua, Students, team');
+        expect(link.getAttribute('aria-label')).to.equal('ua, Students, team (opens in new tab)');
+    });
+
+    it('names a grouped variation without tags Baseline', async () => {
+        const el = await mount({
+            fragment: { ...card, references: [{ path: PZN_PATH, title: 'Students', fields: [] }] },
             variationsToDelete: [PZN_PATH],
         });
 
-        expect(text(el, '.variations .impact-row')).to.equal('Students /acom/en_US/pzn/my-card-ua');
+        expect(text(el, '.impact-row')).to.equal('Baseline Grouped');
     });
 
-    it('lists variations of no known type under Other, capped with "Show all"', async () => {
+    it('uses unresolved grouped metadata without claiming it is Baseline, including via labels', async () => {
+        const el = await mount({
+            variationsToDelete: [PZN_PATH],
+            value: impact([{ key: 'collections', label: 'Collections', rows: [row('plans', { via: [PZN_PATH] })] }], {
+                variationsByPath: new Map([[PZN_PATH, { title: 'Students' }]]),
+            }),
+        });
+
+        expect(text(el, '.impact-row')).to.equal('Students Grouped');
+        await selectTab(el, 'collections');
+        expect(text(el, '.impact-row-via')).to.equal('via Students variation');
+    });
+
+    it('lists every variation of no known type as Other', async () => {
         const others = Array.from({ length: 7 }, (_, i) => `${ROOT}/en_US/other-card-${i}`);
         const el = await mount({ variationsToDelete: others });
-        const rowCount = () => el.shadowRoot.querySelectorAll('.variations .impact-row').length;
 
-        expect(text(el, '.variations .impact-group-label')).to.equal('Other');
-        expect(text(el, '.variations .impact-row')).to.equal('other-card-0 /acom/en_US/other-card-0');
-        expect(rowCount()).to.equal(5);
-        el.shadowRoot.querySelector('.variations .show-all').click();
-        await el.updateComplete;
-
-        expect(rowCount()).to.equal(7);
+        expect(text(el, '.impact-row')).to.equal('other-card-0 Other');
+        expect(el.shadowRoot.querySelectorAll('.impact-row')).to.have.length(7);
     });
 
     for (const title of ['Related card', '']) {
@@ -133,8 +308,9 @@ describe('mas-delete-impact', () => {
             });
 
             const name = title || 'other-card';
-            expect(text(el, '.variations .impact-row')).to.equal(`${name} /acom/en_US/other-card`);
-            expect(text(el, '.removed-from .impact-row-meta')).to.equal(`via ${name} variation`);
+            expect(text(el, '.impact-row')).to.equal(`${name} Other`);
+            await selectTab(el, 'collections');
+            expect(text(el, '.impact-row-via')).to.equal(`via ${name} variation`);
         });
     }
 
@@ -145,6 +321,12 @@ describe('mas-delete-impact', () => {
 
         const box = el.shadowRoot.querySelector('.impact-box');
         expect(el.shadowRoot.activeElement).to.equal(box);
+    });
+
+    it('labels the scrollable impact box as a deletion impact region', async () => {
+        const el = await mount({ variationsToDelete: [EN_CA_PATH] });
+
+        const box = el.shadowRoot.querySelector('.impact-box');
         expect(box.getAttribute('role')).to.equal('region');
         expect(box.getAttribute('aria-label')).to.equal('Deletion impact');
     });
@@ -155,8 +337,8 @@ describe('mas-delete-impact', () => {
             fragment: {
                 ...card,
                 references: [
-                    { path: PZN_PATH, title: 'Students' },
-                    { path: otherPznPath, title: 'Students' },
+                    { path: PZN_PATH, title: 'Students', fields: [] },
+                    { path: otherPznPath, title: 'Students', fields: [] },
                 ],
             },
             value: impact([
@@ -168,93 +350,168 @@ describe('mas-delete-impact', () => {
             ]),
         });
 
-        expect(text(el, '.removed-from .impact-row-meta')).to.equal('via en_CA, Students variations');
+        expect(text(el, '.impact-row-via')).to.equal('via en_CA, Baseline variations');
     });
 
-    it('links each Studio item and shows its locales and the variations it was reached through', async () => {
+    describe('Studio items of the selected type', () => {
+        let el;
+        const column = (selector) => [...el.shadowRoot.querySelectorAll(selector)].map((cell) => cell.textContent.trim());
+
+        beforeEach(async () => {
+            el = await mount({
+                variationsToDelete: [EN_CA_PATH],
+                value: impact([
+                    {
+                        key: 'collections',
+                        label: 'Collections',
+                        rows: [
+                            row('plans', { link: 'https://mas.adobe.com/x', locales: ['en_US', 'en_CA'], via: [EN_CA_PATH] }),
+                        ],
+                    },
+                    { key: 'promoProjects', label: 'Promo Project', rows: [row('black-friday')] },
+                ]),
+            });
+
+            await selectTab(el, 'collections');
+        });
+
+        it('lists only the Studio items of the selected type', () => {
+            expect(el.shadowRoot.querySelectorAll('.impact-row')).to.have.lengthOf(1);
+            expect(column('.impact-row-name .impact-row-link')).to.deep.equal(['plans']);
+        });
+
+        it('links to the Studio item with an accessible new-tab label', () => {
+            const link = el.shadowRoot.querySelector('a.impact-row-link');
+            expect(link.href).to.equal('https://mas.adobe.com/x');
+            expect(link.target).to.equal('_blank');
+            expect(link.getAttribute('aria-label')).to.equal('plans (opens in new tab)');
+            expect(link.querySelector('sp-icon-open-in')).to.be.null;
+        });
+
+        it('lists the locales in a Locales column', () => {
+            expect(column('sp-table-head-cell')).to.deep.equal(['Used in', 'Locales']);
+            expect(column('.impact-row-meta')).to.deep.equal(['en_US, en_CA']);
+        });
+
+        it('names the variation through which the Studio item was reached', () => {
+            expect(text(el, '.impact-row-via')).to.equal('via en_CA variation');
+        });
+    });
+
+    it('drops the Locales column for project types, which are not localized', async () => {
         const el = await mount({
-            variationsToDelete: [EN_CA_PATH],
+            value: impact([{ key: 'promoProjects', label: 'Promo Project', rows: [row('black-friday')] }]),
+        });
+
+        const headings = [...el.shadowRoot.querySelectorAll('sp-table-head-cell')].map((cell) => cell.textContent.trim());
+        expect(headings).to.deep.equal(['Used in']);
+        expect(el.shadowRoot.querySelector('.impact-row-meta')).to.be.null;
+    });
+
+    it('preserves row elements by path when impact rows change order', async () => {
+        const first = row('first');
+        const second = row('second');
+        const el = await mount({
+            value: impact([{ key: 'collections', label: 'Collections', rows: [first, second] }]),
+        });
+        const originalRows = [...el.shadowRoot.querySelectorAll('.impact-row')];
+
+        el.impact = impact([{ key: 'collections', label: 'Collections', rows: [second, first] }]);
+        await el.updateComplete;
+
+        const reorderedRows = [...el.shadowRoot.querySelectorAll('.impact-row')];
+        expect(reorderedRows[0]).to.equal(originalRows[1]);
+        expect(reorderedRows[1]).to.equal(originalRows[0]);
+        expect(rowTexts(el)).to.deep.equal(['second', 'first']);
+    });
+
+    it('shows a Variations tab and one tab per Studio item type with its count, disabling the empty ones and opening on the first with items', async () => {
+        const el = await mount({
             value: impact([
-                {
-                    key: 'collections',
-                    label: 'Collections',
-                    rows: [row('plans', { link: 'https://mas.adobe.com/x', locales: ['en_US', 'en_CA'], via: [EN_CA_PATH] })],
-                },
                 { key: 'promoProjects', label: 'Promo Project', rows: [row('black-friday')] },
+                { key: 'localizationProjects', label: 'Translation Project', rows: [row('q4-rollout')] },
             ]),
         });
 
-        const link = el.shadowRoot.querySelector('.removed-from a.impact-row-link');
-        expect(link.href).to.equal('https://mas.adobe.com/x');
-        expect(link.target).to.equal('_blank');
-        expect(link.getAttribute('aria-label')).to.equal('plans (opens in new tab)');
-        expect(text(el, '.removed-from .impact-row-meta')).to.equal('en_US, en_CA · via en_CA variation');
-        const labels = [...el.shadowRoot.querySelectorAll('.removed-from .impact-group-label')].map((l) => l.textContent);
-        expect(labels).to.deep.equal(['Collections', 'Promo projects']);
-        expect(text(el, '.removed-from .impact-hint')).to.equal(
-            'These items will no longer include this card or its variations.',
-        );
+        expect(tabs(el).map((tab) => [tab.textContent.trim(), tab.disabled])).to.deep.equal([
+            ['Variations', true],
+            ['Collections', true],
+            ['Bulk Publish Projects', true],
+            ['Promo Projects - 1', false],
+            ['Translation Projects - 1', false],
+        ]);
+        expect(selectedTab(el)).to.equal('promoProjects');
+        expect(text(el, '.impact-row-name')).to.equal('black-friday');
+
+        await selectTab(el, 'localizationProjects');
+
+        expect(text(el, '.impact-row-name')).to.equal('q4-rollout');
     });
 
-    it('shows the first 5 rows of a group, then all of them on "Show all", focusing the first revealed link', async () => {
-        const rows = Array.from({ length: 7 }, (_, i) => row(`collection-${i}`, { link: `https://mas.adobe.com/${i}` }));
-        const el = await mount({ value: impact([{ key: 'collections', label: 'Collections', rows }]) });
-        const rowCount = () => el.shadowRoot.querySelectorAll('.removed-from .impact-row').length;
+    it('selects tabs with the keyboard and renders the table in the panel labelled by the selected tab', async () => {
+        const el = await mount({
+            value: impact([
+                { key: 'promoProjects', label: 'Promo Project', rows: [row('black-friday')] },
+                { key: 'localizationProjects', label: 'Translation Project', rows: [row('q4-rollout')] },
+            ]),
+        });
+        el.shadowRoot.querySelector('sp-tab[value="promoProjects"]').focus();
 
-        expect(rowCount()).to.equal(5);
-        const showAll = el.shadowRoot.querySelector('.show-all');
-        expect(showAll.textContent.trim()).to.equal('Show all 7');
-        expect(showAll.getAttribute('aria-expanded')).to.equal('false');
-        const describedBy = el.shadowRoot.getElementById(showAll.getAttribute('aria-describedby'));
-        expect(describedBy.textContent).to.equal('Collections');
-        const controlled = el.shadowRoot.getElementById(showAll.getAttribute('aria-controls'));
-        expect(controlled.classList.contains('impact-rows')).to.be.true;
-        showAll.click();
-        await el.updateComplete;
-
-        expect(rowCount()).to.equal(7);
-        expect(showAll.getAttribute('aria-expanded')).to.equal('true');
-        expect(el.shadowRoot.activeElement).to.equal(controlled.children[5].querySelector('a'));
-    });
-
-    it('toggles "Show all" from the keyboard with Enter and Space, focusing the first revealed row', async () => {
-        const rows = Array.from({ length: 7 }, (_, i) => row(`collection-${i}`));
-        const el = await mount({ value: impact([{ key: 'collections', label: 'Collections', rows }]) });
-        const showAll = el.shadowRoot.querySelector('.show-all');
-        const rowCount = () => el.shadowRoot.querySelectorAll('.removed-from .impact-row').length;
-
-        showAll.focus();
+        await sendKeys({ press: 'ArrowRight' });
         await sendKeys({ press: 'Enter' });
         await el.updateComplete;
+        await el.shadowRoot.querySelector('sp-tabs').updateComplete;
 
-        expect(rowCount()).to.equal(7);
-        expect(showAll.getAttribute('aria-expanded')).to.equal('true');
-        expect(showAll.textContent.trim()).to.equal('Show less');
-        expect(el.shadowRoot.activeElement).to.equal(el.shadowRoot.querySelectorAll('.removed-from .impact-row')[5]);
-
-        showAll.focus();
-        await sendKeys({ press: 'Space' });
-        await el.updateComplete;
-
-        expect(rowCount()).to.equal(5);
-        expect(showAll.getAttribute('aria-expanded')).to.equal('false');
+        const tab = el.shadowRoot.querySelector('sp-tab[value="localizationProjects"]');
+        const panel = el.shadowRoot.querySelector('sp-tab-panel[value="localizationProjects"]');
+        expect(selectedTab(el)).to.equal('localizationProjects');
+        expect(el.shadowRoot.querySelector('sp-tabs').getAttribute('label')).to.equal('Impact categories');
+        expect(tab.getAttribute('aria-controls')).to.equal(panel.id);
+        expect(panel.getAttribute('aria-labelledby')).to.equal(tab.id);
+        expect(panel.getAttribute('role')).to.equal('tabpanel');
+        expect(panel.querySelector('.impact-row-name').textContent.trim()).to.equal('q4-rollout');
+        expect(el.shadowRoot.querySelectorAll('sp-table')).to.have.length(1);
     });
 
-    it('collapses the expanded groups when the fragment or its variations change', async () => {
-        const rows = Array.from({ length: 7 }, (_, i) => row(`collection-${i}`));
-        const el = await mount({ value: impact([{ key: 'collections', label: 'Collections', rows }]) });
-        const rowCount = () => el.shadowRoot.querySelectorAll('.removed-from .impact-row').length;
-        el.shadowRoot.querySelector('.show-all').click();
-        await el.updateComplete;
+    it('adds a tab for Studio item types outside the artifact types only when they have items', async () => {
+        const el = await mount({ value: impact([{ key: 'cards', label: 'Cards', rows: [row('card-a')] }]) });
 
-        el.variationsToDelete = [EN_CA_PATH];
-        await el.updateComplete;
-
-        expect(rowCount()).to.equal(5);
+        expect(tabs(el).map((tab) => tab.textContent.trim())).to.deep.equal([
+            'Variations',
+            'Collections',
+            'Bulk Publish Projects',
+            'Promo Projects',
+            'Translation Projects',
+            'Cards - 1',
+        ]);
+        expect(selectedTab(el)).to.equal('cards');
     });
 
     describe('loading', () => {
-        it('shows the progress and hides the impact and the irreversible line', async () => {
+        it('defers deriving impact rows until loading ends, even without a final impact update', async () => {
+            let bucketReads = 0;
+            const progress = (checked) => ({
+                checked,
+                total: 2,
+                get buckets() {
+                    bucketReads += 1;
+                    return [{ key: 'collections', label: 'Collections', rows: [row('plans')] }];
+                },
+            });
+            const el = await mount({ variationsToDelete: [PZN_PATH], value: progress(0), loading: true });
+            el.impact = progress(1);
+            await el.updateComplete;
+
+            expect(bucketReads).to.equal(0);
+            el.loading = false;
+            await el.updateComplete;
+
+            expect(enabledTabs(el)).to.deep.equal(['variations', 'collections']);
+            await selectTab(el, 'collections');
+            expect(rowTexts(el)).to.deep.equal(['plans']);
+        });
+
+        it('shows the progress and hides the summary and the impact', async () => {
             const el = await mount({
                 variationsToDelete: [EN_CA_PATH, PZN_PATH, PROMO_PATH],
                 value: { checked: 2, total: 4 },
@@ -266,7 +523,7 @@ describe('mas-delete-impact', () => {
             expect(el.shadowRoot.querySelector('.irreversible')).to.be.null;
         });
 
-        it('shows the irreversible line once loaded', async () => {
+        it('ends the summary with the irreversible warning once loaded', async () => {
             const el = await mount();
 
             expect(text(el, '.irreversible')).to.equal("This can't be undone.");
@@ -316,23 +573,23 @@ describe('mas-delete-impact', () => {
         });
         const usage = (pages, updatedAt = '2026-12-01T10:00:00.000Z') => ({ available: true, updatedAt, pages });
 
-        it('lists each page as a link with its locale, region, requests and the variation it came through', async () => {
+        it('lists each page in a Live pages tab with its locale, region, requests and the variation it came through', async () => {
             const el = await mount({
                 variationsToDelete: [EN_CA_PATH],
                 value: impact([], { usage: usage([page('plans', 1200), page('ca/plans', 7, { via: [EN_CA_PATH] })]) }),
             });
 
-            expect(sections(el)).to.deep.equal(['variations', 'live-pages']);
-            const rows = [...el.shadowRoot.querySelectorAll('.live-pages .impact-row')];
-            const link = rows[0].querySelector('a');
+            expect(enabledTabs(el)).to.deep.equal(['variations', 'livePages']);
+            await selectTab(el, 'livePages');
+            const link = el.shadowRoot.querySelector('a.impact-row-link');
             expect(link.getAttribute('href')).to.equal('https://www.adobe.com/plans');
             expect(link.target).to.equal('_blank');
             expect(link.textContent.trim()).to.equal('www.adobe.com/plans');
-            expect(rows.map((r) => r.querySelector('.impact-row-meta').textContent)).to.deep.equal([
-                `en_US · LATAM/Americas · ${(1200).toLocaleString()} req`,
-                'en_US · LATAM/Americas · 7 req · via en_CA variation',
+            expect(rowTexts(el)).to.deep.equal([
+                `www.adobe.com/plans en_US LATAM/Americas ${(1200).toLocaleString()}`,
+                'www.adobe.com/ca/plans via en_CA variation en_US LATAM/Americas 7',
             ]);
-            expect(text(el, '.live-pages .impact-footnote')).to.equal(
+            expect(text(el, '.impact-footnote')).to.equal(
                 `From CDN traffic. Updated ${new Date('2026-12-01T10:00:00.000Z').toLocaleString()}.`,
             );
         });
@@ -342,9 +599,7 @@ describe('mas-delete-impact', () => {
                 value: impact([], { usage: usage([page('plans', 5), page('plans', 3, { locale: 'fr_FR' })]) }),
             });
 
-            const labels = [...el.shadowRoot.querySelectorAll('.live-pages a.impact-row-link')].map((a) =>
-                a.getAttribute('aria-label'),
-            );
+            const labels = [...el.shadowRoot.querySelectorAll('a.impact-row-link')].map((a) => a.getAttribute('aria-label'));
             expect(labels).to.deep.equal([
                 'www.adobe.com/plans, en_US (opens in new tab)',
                 'www.adobe.com/plans, fr_FR (opens in new tab)',
@@ -354,23 +609,16 @@ describe('mas-delete-impact', () => {
         it('counts the live pages in the summary', async () => {
             const el = await mount({ value: impact([], { usage: usage([page('a', 3), page('b', 1)]) }) });
 
-            expect(text(el, '.impact-summary')).to.equal('This deletes the card. 2 live pages showed it in the last 7 days.');
+            expect(text(el, '.impact-summary')).to.equal(
+                "This deletes the card. 2 live pages showed it in the last 7 days. This can't be undone.",
+            );
         });
 
-        it('caps the pages at 5 rows with "Show all"', async () => {
-            const pages = Array.from({ length: 7 }, (_, index) => page(`p${index}`, 10 - index));
-            const el = await mount({ value: impact([], { usage: usage(pages) }) });
-
-            expect(el.shadowRoot.querySelectorAll('.live-pages .impact-row')).to.have.length(5);
-            expect(text(el, '.live-pages .show-all')).to.equal('Show all 7');
-            expect(el.shadowRoot.querySelector('.live-pages .impact-group-label')).to.be.null;
-        });
-
-        it('hides the section when no page requested the card', async () => {
+        it('shows no impact when no page requested the card', async () => {
             const el = await mount({ value: impact([], { usage: usage([]) }) });
 
-            expect(text(el, '.impact-summary')).to.equal('Nothing else uses this card.');
-            expect(sections(el)).to.deep.equal([]);
+            expect(text(el, '.impact-summary')).to.equal("Nothing else uses this card. This can't be undone.");
+            expect(el.shadowRoot.querySelector('.impact-box')).to.be.null;
         });
 
         it('warns when live page data is unavailable', async () => {

@@ -1,5 +1,7 @@
 import { expect, fixture, fixtureSync, html, waitUntil } from '@open-wc/testing';
 import sinon from 'sinon';
+import { sendKeys } from '@web/test-runner-commands';
+import '../src/swc.js';
 import '../src/mas-fragment-editor.js';
 import MasFragmentEditor, { snapFilterToPathDefault, syncGroupedPreviewLocale } from '../src/mas-fragment-editor.js';
 import Store from '../src/store.js';
@@ -29,6 +31,7 @@ import {
     getReferencesCacheGeneration,
     REFERENCES_CACHE_TTL_MS,
 } from '../src/references/references-repository.js';
+import { DELETE_IMPACT_TIMEOUT_MS } from '../src/references/delete-impact.js';
 
 describe('MasFragmentEditor', () => {
     let sandbox;
@@ -1803,18 +1806,33 @@ describe('MasFragmentEditor', () => {
             expect(mockRepo.deleteFragmentWithVariations.calledOnce).to.be.true;
         });
 
-        for (const { title, model, heading } of [
+        for (const { title, model, fields = [], isVariation = false, heading } of [
             { title: 'My card', model: CARD_MODEL_PATH, heading: 'Delete "My card"?' },
             { title: '  ', model: CARD_MODEL_PATH, heading: 'Delete this card?' },
             { title: '', model: COLLECTION_MODEL_PATH, heading: 'Delete this collection?' },
+            {
+                title: '',
+                model: COLLECTION_MODEL_PATH,
+                fields: [{ name: 'compareChart', values: ['<table></table>'] }],
+                heading: 'Delete this compare chart?',
+            },
+            {
+                title: '',
+                model: COLLECTION_MODEL_PATH,
+                fields: [{ name: 'compareChart', values: ['<table></table>'] }],
+                isVariation: true,
+                heading: 'Delete this variation?',
+            },
+            { title: '', model: CARD_MODEL_PATH, isVariation: true, heading: 'Delete this variation?' },
         ]) {
             it(`titles the delete dialog "${heading}"`, () => {
+                sandbox.stub(el.editorContextStore, 'isVariation').returns(isVariation);
                 const fragment = new Fragment({
                     id: 'card-id',
                     path: '/content/dam/mas/sandbox/en_US/card',
                     title,
                     model: { path: model },
-                    fields: [],
+                    fields,
                 });
                 el.inEdit.value = { get: () => fragment };
 
@@ -1968,6 +1986,140 @@ describe('MasFragmentEditor', () => {
 
                 expect(el.deleteImpact).to.include({ checked: 1, total: 1 });
                 expect(deleteButton().hasAttribute('disabled')).to.be.false;
+                const container = document.createElement('div');
+                render(el.deleteConfirmationDialog, container);
+                expect(container.querySelector('sp-dialog').hasAttribute('size')).to.be.false;
+            });
+
+            describe('keyboard and assistive technology', () => {
+                let container;
+
+                const renderDialog = () => render(el.deleteConfirmationDialog, container, { host: el });
+                const dialogHasFocus = () => container.querySelector('sp-dialog').matches(':focus-within');
+
+                beforeEach(async () => {
+                    container = await fixture(html`<div></div>`);
+                    await el.deleteFragment();
+                    renderDialog();
+                    await waitUntil(dialogHasFocus, 'Focus should move into the delete dialog');
+                });
+
+                it('names the dialog after its heading', () => {
+                    const labelIds = container.querySelector('sp-dialog').getAttribute('aria-labelledby').split(' ');
+
+                    const name = labelIds.map((id) => document.getElementById(id).textContent).join(' ');
+
+                    expect(name).to.equal('Delete this card?');
+                });
+
+                it('keeps Tab focus inside the dialog while Delete is disabled', async () => {
+                    const background = await fixture(html`<button>Background</button>`);
+
+                    for (const _ of [1, 2, 3, 4]) {
+                        await sendKeys({ press: 'Tab' });
+                        expect(document.activeElement).not.to.equal(background);
+                    }
+                });
+
+                it('cancels the delete on Escape', async () => {
+                    await sendKeys({ press: 'Escape' });
+
+                    await waitUntil(() => !el.showDeleteDialog, 'Escape should cancel the delete');
+                });
+
+                for (const close of ['Escape', 'Cancel']) {
+                    it(`returns focus to the opener after closing with ${close}`, async () => {
+                        render(nothing, container);
+                        const opener = await fixture(html`<button>Delete</button>`);
+                        opener.focus();
+                        renderDialog();
+                        await waitUntil(dialogHasFocus, 'Focus should move into the delete dialog');
+
+                        if (close === 'Escape') await sendKeys({ press: 'Escape' });
+                        else container.querySelector('sp-button[variant="secondary"]').click();
+                        renderDialog();
+
+                        await waitUntil(() => document.activeElement === opener, 'Focus should return to the opener');
+                    });
+                }
+
+                it('ignores Escape while the delete is in progress', async () => {
+                    pendingLookup.resolve({ items: [] });
+                    await waitUntil(() => !el.deleteImpactLoading);
+                    const pendingDelete = Promise.withResolvers();
+                    mockRepo.deleteFragmentWithVariations = sandbox.stub().returns(pendingDelete.promise);
+                    sandbox.stub(router, 'navigateToPage').returns(sandbox.stub().resolves());
+                    const deleting = el.confirmDelete();
+                    renderDialog();
+
+                    await sendKeys({ press: 'Escape' });
+
+                    expect(el.showDeleteDialog).to.be.true;
+                    expect(container.querySelector('sp-overlay').open).to.be.true;
+                    pendingDelete.resolve({});
+                    await deleting;
+                });
+            });
+
+            it('widens the dialog only once the impact has a table to show', async () => {
+                const variationPath = '/content/dam/mas/sandbox/en_CA/card';
+                const fragment = new Fragment({
+                    id: 'card-id',
+                    path: '/content/dam/mas/sandbox/en_US/card',
+                    fields: [{ name: 'variations', values: [variationPath] }],
+                    references: [{ id: 'variation-id', path: variationPath }],
+                });
+                el.inEdit.value = { get: () => fragment };
+                getReferencedByFragmentId.withArgs('variation-id').resolves({ items: [] });
+                const dialogSize = () => {
+                    const container = document.createElement('div');
+                    render(el.deleteConfirmationDialog, container);
+                    return container.querySelector('sp-dialog').getAttribute('size');
+                };
+
+                await el.deleteFragment();
+                expect(dialogSize()).to.be.null;
+
+                pendingLookup.resolve({ items: [] });
+                await waitUntil(() => !el.deleteImpactLoading);
+                expect(dialogSize()).to.equal('l');
+            });
+
+            it('widens the dialog when only referrers have rows', async () => {
+                await el.deleteFragment();
+                pendingLookup.resolve({
+                    items: [
+                        {
+                            id: 'collection-id',
+                            path: '/content/dam/mas/sandbox/en_US/collection',
+                            title: 'Collection',
+                            model: { path: COLLECTION_MODEL_PATH },
+                        },
+                    ],
+                });
+                await waitUntil(() => !el.deleteImpactLoading);
+
+                expect(el.variationsToDelete).to.deep.equal([]);
+                expect(el.deleteImpact.buckets.some(({ rows }) => rows.length)).to.be.true;
+                const container = document.createElement('div');
+                render(el.deleteConfirmationDialog, container);
+                expect(container.querySelector('sp-dialog').getAttribute('size')).to.equal('l');
+            });
+
+            it('aborts the previous load when delete is triggered again after its results went stale', async () => {
+                await el.deleteFragment();
+                await waitUntil(() => getReferencedByFragmentId.calledOnce);
+                const { abortController: first } = getReferencedByFragmentId.firstCall.args[1];
+
+                clearReferencesCache();
+                await el.deleteFragment();
+                await waitUntil(() => getReferencedByFragmentId.calledTwice);
+                const { abortController: second } = getReferencedByFragmentId.secondCall.args[1];
+
+                expect(first.signal.aborted).to.be.true;
+                expect(second.signal.aborted).to.be.false;
+                pendingLookup.resolve({ items: [] });
+                await waitUntil(() => !el.deleteImpactLoading);
             });
 
             it('reports progress as each target is checked', async () => {
@@ -2244,6 +2396,35 @@ describe('MasFragmentEditor', () => {
                     await waitUntil(() => !el.deleteImpactLoading);
 
                     expect(el.deleteImpact.parentLookupFailed).to.be.false;
+                });
+
+                it('checks referrers while a hung parent lookup runs, then flags the impact once its deadline expires', async () => {
+                    const deadlines = [];
+                    sandbox.stub(AbortSignal, 'timeout').callsFake((ms) => {
+                        const deadline = new AbortController();
+                        deadlines.push({ ms, deadline });
+                        return deadline.signal;
+                    });
+                    sandbox
+                        .stub(el.editorContextStore, 'getLocaleDefaultFragmentAsync')
+                        .returns(Promise.withResolvers().promise);
+
+                    await el.deleteFragment();
+                    await waitUntil(() => getReferencedByFragmentId.called);
+                    const { abortController } = getReferencedByFragmentId.firstCall.args[1];
+                    pendingLookup.resolve({ items: [] });
+                    await new Promise((resolve) => setTimeout(resolve));
+                    expect(el.deleteImpactLoading).to.be.true;
+
+                    for (const { ms, deadline } of deadlines) {
+                        if (ms === DELETE_IMPACT_TIMEOUT_MS) deadline.abort(new DOMException('Timed out', 'TimeoutError'));
+                    }
+                    await el.deleteImpactPromise;
+
+                    expect(abortController.signal.aborted).to.be.false;
+                    expect(el.deleteImpact).to.include({ checked: 1, total: 1, parentLookupFailed: true });
+                    expect(el.deleteImpact.failedTargets).to.deep.equal([]);
+                    expect(deleteButton().hasAttribute('disabled')).to.be.false;
                 });
 
                 it('stops waiting for a stalled parent lookup on cancel', async () => {

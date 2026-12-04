@@ -23,6 +23,7 @@ import {
     clearReferencesCache,
     fetchAllReferencingItems,
     findPromotionProjectForVariation,
+    findPromotionProjectsByTags,
     getFragmentTokens,
     getReferencingFragments,
     getReferencingItems,
@@ -292,7 +293,6 @@ describe('references-repository', () => {
             const enCa = '/content/dam/mas/acom/en_CA/my-card';
             const enIe = '/content/dam/mas/acom/en_IE/my-card';
             const items = [
-                { path: '/content/dam/mas/acom/en_US/collection-a', id: 'us-id' },
                 { path: '/content/dam/mas/acom/en_CA/collection-a', id: 'ca-id', via: [enCa] },
                 { path: '/content/dam/mas/acom/en_IE/collection-a', id: 'ie-id', via: [enIe, enCa] },
             ];
@@ -300,6 +300,30 @@ describe('references-repository', () => {
             const [row] = groupReferencesByCollection(items, openFragmentTokens, 'en_US');
 
             expect(row.via).to.deep.equal([enCa, enIe]);
+        });
+
+        it('treats a row as direct when any locale copy references the card directly', () => {
+            const items = [
+                { path: '/content/dam/mas/acom/en_US/collection-a', id: 'us-id', via: [] },
+                { path: '/content/dam/mas/acom/en_CA/collection-a', id: 'ca-id', via: ['/content/dam/mas/acom/en_CA/my-card'] },
+            ];
+
+            const [row] = groupReferencesByCollection(items, openFragmentTokens, 'en_US');
+
+            expect(row.via).to.deep.equal([]);
+        });
+
+        it('links a row through a resolved locale copy when the representative has no id', () => {
+            const model = { path: COLLECTION_MODEL_PATH };
+            const items = [
+                { path: '/content/dam/mas/acom/en_US/collection-a', model },
+                { path: '/content/dam/mas/acom/en_CA/collection-a', id: 'ca-id', model },
+            ];
+
+            const [row] = groupReferencesByCollection(items, openFragmentTokens, 'en_US');
+
+            expect(row.path).to.equal('/content/dam/mas/acom/en_US/collection-a');
+            expect(hashParams(row.link)).to.include({ query: 'ca-id' });
         });
 
         it('keeps distinct collections in separate rows', () => {
@@ -363,7 +387,10 @@ describe('references-repository', () => {
             const enCa = '/content/dam/mas/acom/en_CA/my-card';
             const frFr = '/content/dam/mas/acom/fr_FR/my-card';
 
-            const projects = groupFlatReferences([{ ...item, via: [enCa] }, { ...item, via: [frFr, enCa] }, { ...item }]);
+            const projects = groupFlatReferences([
+                { ...item, via: [enCa] },
+                { ...item, via: [frFr, enCa] },
+            ]);
 
             expect(projects.map((project) => project.via)).to.deep.equal([[enCa, frFr]]);
         });
@@ -575,6 +602,47 @@ describe('references-repository', () => {
             });
 
             expect(result).to.deep.equal(items);
+        });
+    });
+
+    describe('findPromotionProjectsByTags', () => {
+        const spring = { id: 'spring-id', tags: [{ id: 'mas:promotion/springsale' }] };
+        const summer = { id: 'summer-id', tags: [{ id: 'mas:promotion/summersale' }] };
+        const springTag = { tagId: 'mas:promotion/springsale', via: ['/content/dam/mas/acom/en_US/spring-card'] };
+        const summerTag = { tagId: 'mas:promotion/summersale', via: ['/content/dam/mas/acom/en_US/summer-card'] };
+
+        it('matches a single promotion tag and preserves its metadata', async () => {
+            const loadPromotionProjects = sandbox.stub().resolves([summer, spring]);
+
+            const result = await findPromotionProjectsByTags([springTag], loadPromotionProjects);
+
+            expect(result).to.deep.equal({ matches: [{ ...springTag, project: spring }], failed: false });
+        });
+
+        it('matches multiple promotion tags in tag order while loading projects once', async () => {
+            const loadPromotionProjects = sandbox.stub().resolves([summer, spring]);
+
+            const result = await findPromotionProjectsByTags([springTag, summerTag], loadPromotionProjects);
+
+            expect(result).to.deep.equal({
+                matches: [
+                    { ...springTag, project: spring },
+                    { ...summerTag, project: summer },
+                ],
+                failed: false,
+            });
+            expect(loadPromotionProjects.calledOnce).to.be.true;
+        });
+
+        it('keeps matching projects when only some promotion tags match', async () => {
+            const loadPromotionProjects = sandbox.stub().resolves([summer, spring]);
+
+            const result = await findPromotionProjectsByTags(
+                [{ tagId: 'mas:promotion/missing' }, summerTag, { tagId: 'mas:promotion/spring' }],
+                loadPromotionProjects,
+            );
+
+            expect(result).to.deep.equal({ matches: [{ ...summerTag, project: summer }], failed: false });
         });
     });
 

@@ -169,6 +169,11 @@ export default class MasFragmentEditor extends LitElement {
             max-width: 500px;
         }
 
+        sp-dialog.delete-impact-dialog[size='l'] {
+            --mod-dialog-confirm-large-width: 840px;
+            max-width: 90vw;
+        }
+
         #breadcrumbs {
             margin-bottom: 32px;
         }
@@ -1777,20 +1782,22 @@ export default class MasFragmentEditor extends LitElement {
                 import('./references/mas-delete-impact.js'),
             ]);
             if (!isCurrent()) return;
-            const { parent, error: parentError } = parentFetch
-                ? await withDeadline(abortController, DELETE_IMPACT_TIMEOUT_MS, () => parentFetch).catch((error) => ({ error }))
-                : {};
+            const parentLookup = parentFetch
+                ? withDeadline(abortController, DELETE_IMPACT_TIMEOUT_MS, () => parentFetch).catch((error) => ({ error }))
+                : Promise.resolve({});
+            const [impact, { error: parentError }] = await Promise.all([
+                loadDeleteImpact(this.repository, fragment, variationsToDelete, {
+                    abortController,
+                    parentPath: parentLookup.then(({ parent }) => parent?.path),
+                    onProgress: (progress) => {
+                        if (isCurrent()) this.#updateDeleteImpact(load, { impact: { ...load.impact, ...progress } });
+                    },
+                }),
+                parentLookup,
+            ]);
             if (!isCurrent()) return;
             if (parentError) console.error('Delete impact: parent lookup failed:', parentError);
-            const impact = await loadDeleteImpact(this.repository, fragment, variationsToDelete, {
-                abortController,
-                parentPath: parent?.path,
-                onProgress: (progress) => {
-                    if (isCurrent()) this.#updateDeleteImpact(load, { impact: { ...load.impact, ...progress } });
-                },
-            });
-            if (isCurrent())
-                this.#updateDeleteImpact(load, { impact: { ...impact, parentLookupFailed: Boolean(parentError) } });
+            this.#updateDeleteImpact(load, { impact: { ...impact, parentLookupFailed: Boolean(parentError) } });
         } catch (error) {
             if (!isCurrent()) return;
             console.error('Failed to check what the delete affects:', error);
@@ -1816,6 +1823,7 @@ export default class MasFragmentEditor extends LitElement {
             return;
         }
         this.deleteInProgress = true;
+        document.addEventListener('keydown', this.#blockEscape, true);
         showToast('Deleting fragment...');
         const wasPromoVariation = this.isPromoVariationFragment();
         try {
@@ -1856,11 +1864,23 @@ export default class MasFragmentEditor extends LitElement {
             showToast('Failed to delete fragment', 'negative');
             this.deleteInProgress = false;
         } finally {
+            document.removeEventListener('keydown', this.#blockEscape, true);
             this.showDeleteDialog = false;
             this.#resetDeleteImpact();
             clearReferencesCache();
         }
     }
+
+    #handleDeleteOverlayClosed(event) {
+        if (event.target !== event.currentTarget) return;
+        this.cancelDelete();
+    }
+
+    #blockEscape = (event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+    };
 
     cancelDelete() {
         if (this.deleteInProgress) return;
@@ -2079,41 +2099,53 @@ export default class MasFragmentEditor extends LitElement {
     get deleteDialogHeading() {
         const title = this.fragment?.title?.trim();
         if (title) return `Delete "${title}"?`;
+        if (this.editorContextStore.isVariation(this.fragment?.id)) return 'Delete this variation?';
+        if (this.isCompareChart) return 'Delete this compare chart?';
         return this.fragment?.model?.path === COLLECTION_MODEL_PATH ? 'Delete this collection?' : 'Delete this card?';
     }
 
     get deleteConfirmationDialog() {
         if (!this.showDeleteDialog) return nothing;
         const deleteDisabled = this.deleteInProgress || this.deleteImpactLoading;
+        const showsImpactTable =
+            !this.deleteImpactLoading &&
+            (this.variationsToDelete.length > 0 ||
+                this.deleteImpact?.buckets?.some(({ rows }) => rows.length) ||
+                this.deleteImpact?.usage?.pages?.length > 0);
         return html`
-            <sp-underlay open @click="${this.deleteInProgress ? undefined : this.cancelDelete}"></sp-underlay>
-            <sp-dialog
-                open
-                variant="confirmation"
-                @sp-dialog-confirm="${this.confirmDelete}"
-                @sp-dialog-dismiss="${this.cancelDelete}"
-            >
-                <h1 slot="heading">${this.deleteDialogHeading}</h1>
-                <mas-delete-impact
-                    .fragment=${this.fragment}
-                    .variationsToDelete=${this.variationsToDelete}
-                    .impact=${this.deleteImpact}
-                    .loading=${this.deleteImpactLoading}
-                    .isVariation=${this.editorContextStore.isVariation(this.fragment?.id)}
-                ></mas-delete-impact>
-                <sp-button
-                    slot="button"
-                    variant="secondary"
-                    treatment="outline"
-                    ?disabled=${this.deleteInProgress}
-                    @click="${this.cancelDelete}"
+            <sp-overlay type="modal" open receives-focus="auto" @sp-closed=${this.#handleDeleteOverlayClosed}>
+                <sp-underlay open @click="${this.deleteInProgress ? undefined : this.cancelDelete}"></sp-underlay>
+                <sp-dialog
+                    class="delete-impact-dialog"
+                    open
+                    variant="confirmation"
+                    aria-labelledby="delete-dialog-heading"
+                    size=${showsImpactTable ? 'l' : nothing}
+                    @sp-dialog-confirm="${this.confirmDelete}"
+                    @sp-dialog-dismiss="${this.cancelDelete}"
                 >
-                    Cancel
-                </sp-button>
-                <sp-button slot="button" variant="negative" ?disabled=${deleteDisabled} @click="${this.confirmDelete}">
-                    Delete
-                </sp-button>
-            </sp-dialog>
+                    <h1 slot="heading" id="delete-dialog-heading">${this.deleteDialogHeading}</h1>
+                    <mas-delete-impact
+                        .fragment=${this.fragment}
+                        .variationsToDelete=${this.variationsToDelete}
+                        .impact=${this.deleteImpact}
+                        .loading=${this.deleteImpactLoading}
+                        .isVariation=${this.editorContextStore.isVariation(this.fragment?.id)}
+                    ></mas-delete-impact>
+                    <sp-button
+                        slot="button"
+                        variant="secondary"
+                        treatment="outline"
+                        ?disabled=${this.deleteInProgress}
+                        @click="${this.cancelDelete}"
+                    >
+                        Cancel
+                    </sp-button>
+                    <sp-button slot="button" variant="negative" ?disabled=${deleteDisabled} @click="${this.confirmDelete}">
+                        Delete
+                    </sp-button>
+                </sp-dialog>
+            </sp-overlay>
         `;
     }
 
