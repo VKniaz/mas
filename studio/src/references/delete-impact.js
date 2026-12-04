@@ -23,7 +23,7 @@ import {
     isExcludedReference,
     isSelfLocaleVariationPath,
 } from './references-repository.js';
-import { canFetchFragmentUsage, fetchFragmentsUsage, resolveRegion } from './usage-repository.js';
+import { canFetchFragmentUsage, fetchFragmentsUsage, formatCountries, resolveRegion } from './usage-repository.js';
 
 export const DELETE_IMPACT_TIMEOUT_MS = 10_000;
 export const DELETE_IMPACT_TOTAL_TIMEOUT_MS = 15_000;
@@ -244,30 +244,21 @@ async function lookUpFragment(aem, fragment, ignoredPaths, parentPath, deadline)
 }
 
 /**
- * Resolves each variation deleted with the fragment, by path when the fragment's references do not
- * carry its id, so every id is known before any `referencedBy` lookup finishes. Keeps the resolved
- * display data even if resolving fails.
+ * Resolves a variation deleted with the fragment, by path when the fragment's references do not carry
+ * its id. Keeps the known display data even if resolving fails.
  *
- * @returns {Promise<Map<string, { variation?: Object, error?: Error }>>}
+ * @returns {Promise<{ variation?: Object, error?: Error }>}
  */
-async function resolveVariations(aem, paths, referencesByPath, deadline) {
-    const resolved = await processConcurrently(
-        paths,
-        async (path) => {
-            const knownReference = referencesByPath.get(path);
-            if (knownReference?.id) return { variation: knownReference };
-            try {
-                const { id, title, fields } = await deadline((controller) =>
-                    aem.sites.cf.fragments.getByPath(path, { references: 'none', signal: controller.signal }),
-                );
-                return { variation: { ...knownReference, id, title, fields } };
-            } catch (error) {
-                return { variation: knownReference, error };
-            }
-        },
-        VARIATIONS_CONCURRENCY_LIMIT,
-    );
-    return new Map(paths.map((path, index) => [path, resolved[index]]));
+async function resolveVariation(aem, path, knownReference, deadline) {
+    if (knownReference?.id) return { variation: knownReference };
+    try {
+        const { id, title, fields } = await deadline((controller) =>
+            aem.sites.cf.fragments.getByPath(path, { references: 'none', signal: controller.signal }),
+        );
+        return { variation: { ...knownReference, id, title, fields } };
+    } catch (error) {
+        return { variation: knownReference, error };
+    }
 }
 
 /**
@@ -290,9 +281,9 @@ async function lookUpVariation(aem, path, { variation, error }, deadline) {
 /**
  * Merges the pages that requested any of the targets into one list, busiest first. A page requested
  * through several targets is listed once with its requests summed, and `via` names the variations it
- * requested (none when it requested the fragment itself), in path order. Its region is resolved
- * again from the requests each target's region sent it, so it falls back to Global when no region
- * dominates the merged traffic.
+ * requested (none when it requested the fragment itself), in path order. Its countries and region are
+ * resolved again from the raw per-country and per-region requests summed across targets, so it falls
+ * back to Global when no region dominates the merged traffic.
  *
  * @param {Array<{ path: string|null, usage: { updatedAt: string|null, pages: Array<Object> } }>} targets
  * @returns {{ updatedAt: string|null, pages: Array<Object> }}
@@ -303,7 +294,7 @@ export function mergeUsagePages(targets) {
     const orderedTargets = [...targets].sort((a, b) => (a.path ?? '').localeCompare(b.path ?? ''));
     for (const { path, usage } of orderedTargets) {
         if (usage.updatedAt && (!updatedAt || usage.updatedAt > updatedAt)) updatedAt = usage.updatedAt;
-        for (const page of usage.pages) {
+        for (const { requestsByCountry = {}, requestsByRegion = {}, ...page } of usage.pages) {
             const key = `${page.url}#${page.locale}`;
             const merged = pages.get(key);
             if (!merged) {
@@ -311,12 +302,19 @@ export function mergeUsagePages(targets) {
                     ...page,
                     direct: !path,
                     via: new Set(path ? [path] : []),
-                    requestsByRegion: { [page.region]: page.requests },
+                    requestsByCountry: { ...requestsByCountry },
+                    requestsByRegion: { ...requestsByRegion },
                 });
                 continue;
             }
             merged.requests += page.requests;
-            merged.requestsByRegion[page.region] = (merged.requestsByRegion[page.region] ?? 0) + page.requests;
+            for (const [country, requests] of Object.entries(requestsByCountry)) {
+                merged.requestsByCountry[country] = (merged.requestsByCountry[country] ?? 0) + requests;
+            }
+            for (const [region, requests] of Object.entries(requestsByRegion)) {
+                merged.requestsByRegion[region] = (merged.requestsByRegion[region] ?? 0) + requests;
+            }
+            merged.countries = formatCountries(merged.requestsByCountry);
             merged.region = resolveRegion(null, merged.requests, merged.requestsByRegion);
             if (path) merged.via.add(path);
             else merged.direct = true;
@@ -324,7 +322,7 @@ export function mergeUsagePages(targets) {
     }
     return {
         updatedAt,
-        pages: Array.from(pages.values(), ({ direct, via, requestsByRegion, ...page }) => ({
+        pages: Array.from(pages.values(), ({ direct, via, requestsByCountry, requestsByRegion, ...page }) => ({
             ...page,
             via: direct ? [] : [...via],
         })).sort((a, b) => b.requests - a.requests || a.url.localeCompare(b.url) || a.locale.localeCompare(b.locale)),
@@ -389,10 +387,11 @@ async function findPromotionProjects(repository, fragment, variationsToDelete, d
  * when it references the fragment itself). Promotion projects, which `referencedBy` never returns,
  * are matched by the fragment's promotion tag and by the folder of each promo variation deleted with it.
  *
- * Variations missing from the fragment's references are resolved by path first. One batched
- * `fragment-usage` request, run alongside the `referencedBy` lookups, then lists the live pages that
- * requested the fragment or any variation with a known id (`usage`, see `mergeUsagePages`). It is
- * skipped, leaving `usage` null, when Studio has no IO backend.
+ * Each variation missing from the fragment's references is resolved by path before its own lookup,
+ * without holding up the fragment's or any other target's. One batched `fragment-usage` request, sent
+ * once every variation is resolved and run alongside the `referencedBy` lookups, then lists the live
+ * pages that requested the fragment or any variation with a known id (`usage`, see `mergeUsagePages`).
+ * It is skipped, leaving `usage` null, when Studio has no IO backend.
  *
  * All lookups share a five-wide request limiter. Every request is aborted after `timeoutMs` from
  * dispatch, and the whole load after `totalTimeoutMs`: the lookups still pending or not yet started
@@ -439,29 +438,36 @@ export async function loadDeleteImpact(repository, fragment, variationsToDelete,
     const promotionLookup = findPromotionProjects(repository, fragment, variationsToDelete, deadline, signal);
 
     onProgress?.({ checked, total });
-    const variations = await resolveVariations(aem, variationsToDelete, referencesByPath, deadline);
-    for (const [path, { variation }] of variations) if (variation?.id) usageTargets.set(variation.id, path);
-    const liveLookup = findLivePages(fetchUsage, usageTargets, deadline, signal);
-    await processConcurrently(
-        [null, ...variationsToDelete],
-        async (path) => {
-            if (signal.aborted) return;
-            const { items, variation, error } = path
-                ? await lookUpVariation(aem, path, variations.get(path), deadline)
-                : await lookUpFragment(aem, fragment, ignoredPaths, parentPath, deadline);
-            if (signal.aborted) return;
-            addReferrers(referrers, items, path);
-            if (variation) variationsByPath.set(path, variation);
-            if (error) {
-                const target = path ?? fragment.path;
-                failedTargets.add(target);
-                console.error('Delete impact: reference lookup failed for', target, error);
-            }
-            checked += 1;
-            onProgress?.({ checked, total });
-        },
-        VARIATIONS_CONCURRENCY_LIMIT,
+    const checkTarget = async (path, lookup) => {
+        const { items, variation, error } = await lookup;
+        if (signal.aborted) return;
+        addReferrers(referrers, items, path);
+        if (variation) variationsByPath.set(path, variation);
+        if (error) {
+            const target = path ?? fragment.path;
+            failedTargets.add(target);
+            console.error('Delete impact: reference lookup failed for', target, error);
+        }
+        checked += 1;
+        onProgress?.({ checked, total });
+    };
+    const fragmentCheck = checkTarget(null, lookUpFragment(aem, fragment, ignoredPaths, parentPath, deadline));
+    const resolvedVariations = variationsToDelete.map((path) =>
+        resolveVariation(aem, path, referencesByPath.get(path), deadline),
     );
+    const variationChecks = variationsToDelete.map((path, index) =>
+        checkTarget(
+            path,
+            resolvedVariations[index].then((resolved) => lookUpVariation(aem, path, resolved, deadline)),
+        ),
+    );
+    const liveLookup = Promise.all(resolvedVariations).then((resolved) => {
+        for (const [index, { variation }] of resolved.entries()) {
+            if (variation?.id) usageTargets.set(variation.id, variationsToDelete[index]);
+        }
+        return findLivePages(fetchUsage, usageTargets, deadline, signal);
+    });
+    await Promise.all([fragmentCheck, ...variationChecks]);
     const [promotion, usage] = await Promise.all([promotionLookup, liveLookup]);
     for (const { item, via } of promotion.referrers) addReferrers(referrers, [item], via);
     const items = normalizeReferrers(referrers, ignoredPaths, await parentPath);

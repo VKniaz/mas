@@ -230,6 +230,14 @@ describe('usage-repository', () => {
             expect(result.pages[0].region).to.equal('LATAM/Americas');
         });
 
+        it('keeps the raw country and region requests so merged pages can be resolved again', () => {
+            const result = parseWith([{ url: 'https://www.adobe.com/express/', requests: 5, countries: { US: 4, GB: 1 } }]);
+            expect(result.pages[0]).to.deep.include({
+                requestsByCountry: { US: 4, GB: 1 },
+                requestsByRegion: { 'LATAM/Americas': 4, EMEA: 1 },
+            });
+        });
+
         it('weighs the region against the page total, not only its listed countries', () => {
             const result = parseWith([{ url: 'https://www.adobe.com/uk/', requests: 100, countries: { GB: 70 } }]);
             expect(result.pages[0].region).to.equal(GLOBAL_REGION);
@@ -269,6 +277,81 @@ describe('usage-repository', () => {
 
         beforeEach(() => {
             clearReferencesCache();
+        });
+
+        afterEach(() => {
+            sinon.restore();
+        });
+
+        it('returns unavailable for a pre-aborted signal without starting a request', async () => {
+            const fetchImpl = sinon.stub();
+
+            const result = await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl, signal: AbortSignal.abort() });
+
+            expect(result).to.deep.equal({ available: false });
+            expect(fetchImpl.called).to.equal(false);
+        });
+
+        for (const [field, value] of [
+            ['ioBaseUrl', 'https://other-io.example'],
+            ['token', 'other-ims-token'],
+        ]) {
+            it(`does not reuse usage across a change in ${field}`, async () => {
+                const fetchImpl = sinon.stub().resolves(jsonResponse(payload()));
+                await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl });
+                fetchImpl.resolves(jsonResponse(payload({ pages: [] })));
+
+                const result = await fetchFragmentUsage(FRAGMENT_ID, { ...options, [field]: value, fetchImpl });
+
+                expect(fetchImpl.callCount).to.equal(2);
+                expect(result.pages).to.deep.equal([]);
+            });
+        }
+
+        it('bounds a hung request even while a caller still waits, then retries', async () => {
+            const clock = sinon.useFakeTimers();
+            const fetchImpl = sinon.stub();
+            fetchImpl.onFirstCall().returns(new Promise(() => {}));
+            fetchImpl.resolves(jsonResponse(payload()));
+            let settled = false;
+            const pending = fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl }).then((result) => {
+                settled = true;
+                return result;
+            });
+
+            await clock.tickAsync(29_999);
+            expect(settled).to.equal(false);
+            await clock.tickAsync(1);
+            expect(settled).to.equal(true);
+            expect(await pending).to.deep.equal({ available: false });
+            expect(fetchImpl.firstCall.args[1].signal.aborted).to.equal(true);
+            expect((await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl })).available).to.equal(true);
+            expect(fetchImpl.callCount).to.equal(2);
+            expect(clock.countTimers()).to.equal(0);
+        });
+
+        it('does not let an old failure evict a replacement after a clear', async () => {
+            let rejectFirst;
+            const fetchImpl = sinon.stub();
+            fetchImpl.onFirstCall().returns(
+                new Promise((resolve, reject) => {
+                    rejectFirst = reject;
+                }),
+            );
+            fetchImpl.resolves(jsonResponse(payload()));
+            const first = fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl });
+            clearReferencesCache();
+            await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl });
+
+            rejectFirst(new Error('old failure'));
+            expect(await first).to.deep.equal({ available: false });
+            await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl });
+
+            expect(fetchImpl.callCount).to.equal(2);
+        });
+
+        afterEach(() => {
+            sinon.restore();
         });
 
         it('returns unavailable without a fragment id', async () => {
@@ -375,7 +458,6 @@ describe('usage-repository', () => {
             await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl });
             clock.tick(REFERENCES_CACHE_TTL_MS);
             await fetchFragmentUsage(FRAGMENT_ID, { ...options, fetchImpl });
-            clock.restore();
 
             expect(fetchImpl.callCount).to.equal(2);
         });
@@ -412,6 +494,62 @@ describe('usage-repository', () => {
 
         beforeEach(() => {
             clearReferencesCache();
+        });
+
+        afterEach(() => {
+            sinon.restore();
+        });
+
+        it('returns unavailable for a pre-aborted batch without starting a request', async () => {
+            const fetchImpl = sinon.stub();
+
+            const result = await fetchFragmentsUsage([FRAGMENT_ID, OTHER_ID], {
+                ...options,
+                fetchImpl,
+                signal: AbortSignal.abort(),
+            });
+
+            expect(result).to.deep.equal({ available: false });
+            expect(fetchImpl.called).to.equal(false);
+        });
+
+        it('keeps a shared batch alive for its remaining single-fragment caller', async () => {
+            let resolve;
+            const fetchImpl = sinon.stub().returns(
+                new Promise((done) => {
+                    resolve = done;
+                }),
+            );
+            const controller = new AbortController();
+            const batch = fetchFragmentsUsage([FRAGMENT_ID, OTHER_ID], { ...options, fetchImpl, signal: controller.signal });
+            const single = fetchFragmentUsage(OTHER_ID, { ...options, fetchImpl });
+            controller.abort();
+
+            expect(await batch).to.deep.equal({ available: false });
+            expect(fetchImpl.firstCall.args[1].signal.aborted).to.equal(false);
+            resolve(batchAnswer(...fetchImpl.firstCall.args));
+            expect((await single).available).to.equal(true);
+            expect(fetchImpl.callCount).to.equal(1);
+        });
+
+        it('times out a hung batch and releases every waiter and cached id', async () => {
+            const clock = sinon.useFakeTimers();
+            const fetchImpl = sinon.stub();
+            fetchImpl.onFirstCall().returns(new Promise(() => {}));
+            fetchImpl.callsFake(batchAnswer);
+            let settled = false;
+            const batch = fetchFragmentsUsage([FRAGMENT_ID, OTHER_ID], { ...options, fetchImpl }).then((result) => {
+                settled = true;
+                return result;
+            });
+            const single = fetchFragmentUsage(OTHER_ID, { ...options, fetchImpl });
+
+            await clock.tickAsync(30_000);
+            expect(settled).to.equal(true);
+            expect(await batch).to.deep.equal({ available: false });
+            expect(await single).to.deep.equal({ available: false });
+            expect((await fetchFragmentsUsage([FRAGMENT_ID, OTHER_ID], { ...options, fetchImpl })).available).to.equal(true);
+            expect(fetchImpl.callCount).to.equal(2);
         });
 
         it('posts every id in one request and normalises each item', async () => {

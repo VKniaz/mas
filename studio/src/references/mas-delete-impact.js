@@ -119,7 +119,7 @@ export class MasDeleteImpact extends LitElement {
                     columns: usedInColumns(tab.key),
                     renderRow: this.#renderReferenceRow,
                 })),
-                ...(this.impact?.usage?.available
+                ...(this.#livePageRows.length > 0
                     ? [
                           {
                               key: LIVE_PAGES_TAB,
@@ -293,7 +293,7 @@ export class MasDeleteImpact extends LitElement {
                         class="impact-row-link"
                         href=${row.url}
                         target="_blank"
-                        rel="noopener"
+                        rel="noopener noreferrer"
                         aria-label="${[label, row.locale].filter(Boolean).join(', ')} (opens in new tab)"
                     >
                         <span>${label}</span>

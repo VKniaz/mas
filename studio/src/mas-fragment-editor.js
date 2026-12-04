@@ -1690,35 +1690,40 @@ export default class MasFragmentEditor extends LitElement {
      * Paths of the variations deleted with the open fragment: its locale and grouped variations and
      * its promo variations, once the pending promo variation probe has settled. A variation deletes
      * only its own promo variations; a grouped variation also lists its own.
+     * @param {Object} fragment the fragment to delete, captured before any await
      * @param {boolean} isVariation
      * @returns {Promise<string[]>} rejects when the promo variation probe failed
      */
-    async #resolveVariationsToDelete(isVariation) {
-        if (isVariation && !Fragment.isGroupedVariationPath(this.fragment.path)) return [];
-        if (this.#pendingPromoRefresh?.fragmentId === this.fragment.id) await this.#pendingPromoRefresh.promise;
-        const promoVariationPaths = this.fragment.listPromoVariations().map((variation) => variation.path);
-        const fieldVariations = isVariation ? [] : this.fragment.getVariations();
+    async #resolveVariationsToDelete(fragment, isVariation) {
+        if (isVariation && !Fragment.isGroupedVariationPath(fragment.path)) return [];
+        if (this.#pendingPromoRefresh?.fragmentId === fragment.id) await this.#pendingPromoRefresh.promise;
+        const promoVariationPaths = fragment.listPromoVariations().map((variation) => variation.path);
+        const fieldVariations = isVariation ? [] : fragment.getVariations();
         return [...new Set([...fieldVariations, ...promoVariationPaths])];
     }
 
     async deleteFragment() {
-        this.variationsToDelete = [];
+        if (!this.canDeleteFragment) {
+            this.variationsToDelete = [];
+            showToast('You do not have permission to delete promo variations.', 'negative');
+            return;
+        }
+        const fragment = this.fragment;
+        const isVariation = this.editorContextStore.isVariation(fragment.id);
+        const variationsToDelete = await this.#resolveVariationsToDelete(fragment, isVariation).catch((error) => {
+            console.error('Failed to probe promo variations:', error);
+            return null;
+        });
+        if (!this.isConnected || this.fragment !== fragment) return;
         if (!this.canDeleteFragment) {
             showToast('You do not have permission to delete promo variations.', 'negative');
             return;
         }
-        const isVariation = this.editorContextStore.isVariation(this.fragment.id);
-        try {
-            this.variationsToDelete = await this.#resolveVariationsToDelete(isVariation);
-        } catch (error) {
-            console.error('Failed to probe promo variations:', error);
+        if (!variationsToDelete) {
             showToast('Failed to check for promo variations. Please try again.', 'negative');
             return;
         }
-        if (!this.canDeleteFragment) {
-            showToast('You do not have permission to delete promo variations.', 'negative');
-            return;
-        }
+        this.variationsToDelete = variationsToDelete;
         const load = this.#startDeleteImpactLoad(isVariation, this.variationsToDelete);
         this.deleteImpactPromise = load.promise;
         this.showDeleteDialog = true;
@@ -1731,8 +1736,15 @@ export default class MasFragmentEditor extends LitElement {
         if (!this.fragment || this.showDeleteDialog || !this.canDeleteFragment) return;
         const fragment = this.fragment;
         const isVariation = this.editorContextStore.isVariation(fragment.id);
-        const variationsToDelete = await this.#resolveVariationsToDelete(isVariation).catch(() => null);
-        if (!variationsToDelete || !this.isConnected || this.showDeleteDialog || this.fragment !== fragment) return;
+        const variationsToDelete = await this.#resolveVariationsToDelete(fragment, isVariation).catch(() => null);
+        if (
+            !variationsToDelete ||
+            !this.isConnected ||
+            this.showDeleteDialog ||
+            this.fragment !== fragment ||
+            !this.canDeleteFragment
+        )
+            return;
         return this.#startDeleteImpactLoad(isVariation, variationsToDelete).promise;
     }
 

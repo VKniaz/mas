@@ -584,6 +584,8 @@ describe('mas-delete-impact', () => {
             const link = el.shadowRoot.querySelector('a.impact-row-link');
             expect(link.getAttribute('href')).to.equal('https://www.adobe.com/plans');
             expect(link.target).to.equal('_blank');
+            expect(link.relList.contains('noopener')).to.be.true;
+            expect(link.relList.contains('noreferrer')).to.be.true;
             expect(link.textContent.trim()).to.equal('www.adobe.com/plans');
             expect(rowTexts(el)).to.deep.equal([
                 `www.adobe.com/plans en_US LATAM/Americas ${(1200).toLocaleString()}`,
@@ -619,6 +621,16 @@ describe('mas-delete-impact', () => {
 
             expect(text(el, '.impact-summary')).to.equal("Nothing else uses this card. This can't be undone.");
             expect(el.shadowRoot.querySelector('.impact-box')).to.be.null;
+        });
+
+        it('hides the empty Live pages tab when variations are deleted', async () => {
+            const el = await mount({
+                variationsToDelete: [EN_CA_PATH],
+                value: impact([], { usage: usage([]) }),
+            });
+
+            expect(enabledTabs(el)).to.deep.equal(['variations']);
+            expect(el.shadowRoot.querySelector('sp-tab[value="livePages"]')).to.be.null;
         });
 
         it('warns when live page data is unavailable', async () => {

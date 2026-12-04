@@ -293,6 +293,7 @@ class MasQuickActions extends LitElement {
     }
 
     #dispatchIntent(action) {
+        if (this.disabled.has(action)) return;
         this.dispatchEvent(new CustomEvent('quick-action-intent', { detail: { action } }));
     }
 

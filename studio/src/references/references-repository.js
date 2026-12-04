@@ -10,6 +10,11 @@ import {
 } from '../constants.js';
 import { getDefaultLocaleCode } from '../locales.js';
 import { findPromotionProjectIdByTag, getPromotionTagFromFragment } from '../promotions/promotion-model.js';
+import { createReferenceCache } from './reference-cache.js';
+import Events from '../events.js';
+import Store from '../store.js';
+
+export { REFERENCES_CACHE_TTL_MS } from './reference-cache.js';
 
 /**
  * Verified cap for the GET-by-id `referencedBy` endpoint. `limit=99` is rejected with a 400;
@@ -23,16 +28,9 @@ export const REFERENCED_BY_PAGE_LIMIT = 50;
  */
 export const REFERENCED_BY_MAX_PAGES = 20;
 
-/**
- * How long a fragment's `referencedBy` and live usage lookups are reused across the details panel, the
- * delete dialog and its prefetch. Saves and deletes clear them sooner, since they can change any referrer.
- */
-export const REFERENCES_CACHE_TTL_MS = 60_000;
-
 const MAS_CONTENT_ROOT = '/content/dam/mas';
 
-/** Fragment id -> { promise, controller, waiting, settled, expiresAt }. */
-const referencingItemsCache = new Map();
+const referencingItemsCache = createReferenceCache();
 let referencesCacheGeneration = 0;
 
 /** Forgets every cached lookup; in-flight ones still settle for the callers already waiting. */
@@ -40,6 +38,11 @@ export function clearReferencesCache() {
     referencingItemsCache.clear();
     referencesCacheGeneration += 1;
 }
+
+Events.fragmentChanged.subscribe(clearReferencesCache);
+Store.profile.subscribe((profile, previous) => {
+    if (profile?.userId !== previous?.userId) clearReferencesCache();
+});
 
 /** Changes on every clear, so results memoized from an earlier generation can be recognised as stale. */
 export function getReferencesCacheGeneration() {
@@ -393,43 +396,14 @@ export function getFragmentTokens(fragment) {
 }
 
 /**
- * The shared lookup for one fragment: a live cached one, or a new one. A new lookup runs on its own
- * controller, so one caller giving up does not fail the others waiting on it.
- */
-function getReferencingItemsLookup(aem, fragment) {
-    const now = Date.now();
-    for (const [id, entry] of referencingItemsCache) {
-        if (entry.settled && entry.expiresAt <= now) referencingItemsCache.delete(id);
-    }
-    const cached = referencingItemsCache.get(fragment.id);
-    if (cached && cached.expiresAt > now) return cached;
-    const fragmentTokens = getFragmentTokens(fragment);
-    const lookup = {
-        controller: new AbortController(),
-        waiting: 0,
-        settled: false,
-        expiresAt: now + REFERENCES_CACHE_TTL_MS,
-    };
-    lookup.promise = fetchAllReferencingItems(aem, fragment.id, { abortController: lookup.controller })
-        .then((items) => items.filter((item) => !isExcludedReference(item, fragmentTokens)))
-        .finally(() => {
-            lookup.settled = true;
-        });
-    lookup.promise.catch(() => {
-        if (referencingItemsCache.get(fragment.id) === lookup) referencingItemsCache.delete(fragment.id);
-    });
-    referencingItemsCache.set(fragment.id, lookup);
-    return lookup;
-}
-
-/**
  * Fetches every page of the GET-by-id `referencedBy` endpoint for one fragment and drops the false
  * positives (self-locale variations, cross-surface clones).
  *
- * The lookup is shared by fragment id for `REFERENCES_CACHE_TTL_MS`, so the details panel, the
- * delete dialog and its prefetch request it once. `signal` only stops this caller waiting; the
+ * The lookup is scoped to the AEM client, host, bucket, IMS user and credentials for
+ * `REFERENCES_CACHE_TTL_MS`, so the details panel, delete dialog and prefetch request it once.
+ * Fragment writes and session/environment changes invalidate it sooner. `signal` only stops this caller waiting; the
  * request itself is aborted once every caller waiting on it has stopped. A failed lookup is not
- * kept, so the next caller retries.
+ * kept, so the next caller retries. Requests time out after 30 seconds, even if a caller still waits.
  *
  * @param {import('../aem/aem.js').AEM} aem
  * @param {{ id: string, path: string }} fragment
@@ -437,24 +411,20 @@ function getReferencingItemsLookup(aem, fragment) {
  * @returns {Promise<Array<Object>>}
  */
 export async function getReferencingItems(aem, fragment, { signal } = {}) {
-    signal?.throwIfAborted();
-    const lookup = getReferencingItemsLookup(aem, fragment);
-    lookup.waiting += 1;
-    let stopWaiting;
-    const stopped = new Promise((resolve, reject) => {
-        stopWaiting = () => reject(signal.reason);
-        signal?.addEventListener('abort', stopWaiting, { once: true });
+    const itemsById = await referencingItemsCache.get([fragment.id], {
+        scope: [
+            aem,
+            aem.baseUrl,
+            aem.bucket,
+            Store.profile.value?.userId,
+            aem.headers?.Authorization,
+            sessionStorage.getItem('masAccessToken'),
+        ],
+        signal,
+        load: ([id], abortController) => fetchAllReferencingItems(aem, id, { abortController }),
     });
-    try {
-        return await Promise.race([lookup.promise, stopped]);
-    } finally {
-        signal?.removeEventListener('abort', stopWaiting);
-        lookup.waiting -= 1;
-        if (!lookup.waiting && !lookup.settled) {
-            lookup.controller.abort(signal?.reason);
-            if (referencingItemsCache.get(fragment.id) === lookup) referencingItemsCache.delete(fragment.id);
-        }
-    }
+    const fragmentTokens = getFragmentTokens(fragment);
+    return itemsById.get(fragment.id).filter((item) => !isExcludedReference(item, fragmentTokens));
 }
 
 /**

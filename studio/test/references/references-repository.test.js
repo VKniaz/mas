@@ -1,5 +1,7 @@
 import { expect } from '@open-wc/testing';
 import sinon from 'sinon';
+import { AEM } from '../../src/aem/aem.js';
+import Store from '../../src/store.js';
 import {
     BULK_PUBLISH_PROJECT_MODEL_PATH,
     BULK_PUBLISH_PROJECTS_FOLDER,
@@ -525,6 +527,54 @@ describe('references-repository', () => {
                 expect(results).to.deep.equal([[kept], [kept], [kept]]);
             });
 
+            it('does not reuse references after the AEM bucket changes behind the same proxy', async () => {
+                const aem = aemResolving([kept]);
+                aem.baseUrl = 'http://localhost:3000';
+                aem.bucket = 'first';
+                await getReferencingItems(aem, card);
+
+                aem.bucket = 'second';
+                aem.sites.cf.fragments.getReferencedByFragmentId.resolves({ items: [] });
+
+                expect(await getReferencingItems(aem, card)).to.deep.equal([]);
+            });
+
+            it('does not reuse references when the IMS user changes and then switches back', async () => {
+                const profile = Store.profile.get();
+                const aem = aemResolving([kept]);
+                try {
+                    Store.profile.set({ userId: 'first' });
+                    await getReferencingItems(aem, card);
+                    Store.profile.set(null);
+                    Store.profile.set({ userId: 'second' });
+                    await getReferencingItems(aem, card);
+                    aem.sites.cf.fragments.getReferencedByFragmentId.resolves({ items: [] });
+                    Store.profile.set({ userId: 'first' });
+
+                    expect(await getReferencingItems(aem, card)).to.deep.equal([]);
+                } finally {
+                    Store.profile.set(profile);
+                }
+            });
+
+            it('bounds a hung shared request even with a timeout-less waiter and retries immediately', async () => {
+                const clock = sandbox.useFakeTimers();
+                const { aem, getReferencedByFragmentId } = aemPending();
+                const dialog = new AbortController();
+                const waiting = getReferencingItems(aem, card).catch((error) => error);
+                const deleted = getReferencingItems(aem, card, { signal: dialog.signal }).catch((error) => error);
+                dialog.abort(new DOMException('Delete timed out', 'TimeoutError'));
+
+                await clock.tickAsync(30_000);
+
+                expect(getReferencedByFragmentId.firstCall.args[1].abortController.signal.aborted).to.equal(true);
+                expect((await waiting).name).to.equal('TimeoutError');
+                expect((await deleted).name).to.equal('TimeoutError');
+                getReferencedByFragmentId.resolves({ items: [kept] });
+                expect(await getReferencingItems(aem, card)).to.deep.equal([kept]);
+                expect(getReferencedByFragmentId.callCount).to.equal(2);
+            });
+
             it('keeps the request going for the others when one caller aborts', async () => {
                 const { aem, getReferencedByFragmentId, resolve } = aemPending();
                 const abortController = new AbortController();
@@ -540,13 +590,15 @@ describe('references-repository', () => {
             });
 
             it('aborts the request once every caller has aborted, and retries on the next call', async () => {
-                const { aem, getReferencedByFragmentId } = aemPending();
+                const { aem, getReferencedByFragmentId, resolve } = aemPending();
                 const abortController = new AbortController();
 
                 const aborted = getReferencingItems(aem, card, { signal: abortController.signal }).catch((error) => error);
                 abortController.abort(new Error('closed'));
                 await aborted;
-                getReferencingItems(aem, card);
+                const retry = getReferencingItems(aem, card);
+                resolve([kept]);
+                expect(await retry).to.deep.equal([kept]);
 
                 expect(getReferencedByFragmentId.firstCall.args[1].abortController.signal.aborted).to.equal(true);
                 expect(getReferencedByFragmentId.callCount).to.equal(2);
@@ -575,6 +627,68 @@ describe('references-repository', () => {
                 expect(await getReferencingItems(aem, card)).to.deep.equal([kept]);
             });
 
+            it('does not reuse a lookup from another AEM client', async () => {
+                const first = aemResolving([kept]);
+                const second = aemResolving([]);
+
+                await getReferencingItems(first, card);
+
+                expect(await getReferencingItems(second, card)).to.deep.equal([]);
+                expect(second.sites.cf.fragments.getReferencedByFragmentId.calledOnce).to.equal(true);
+            });
+
+            for (const [field, initial, changed] of [
+                ['baseUrl', 'https://author.example', 'https://other-author.example'],
+                ['headers', { Authorization: 'Bearer first-user' }, { Authorization: 'Bearer second-user' }],
+            ]) {
+                it(`does not reuse a lookup after the AEM ${field} changes`, async () => {
+                    const aem = aemResolving([kept]);
+                    aem[field] = initial;
+                    await getReferencingItems(aem, card);
+                    aem[field] = changed;
+                    aem.sites.cf.fragments.getReferencedByFragmentId.resolves({ items: [] });
+
+                    expect(await getReferencingItems(aem, card)).to.deep.equal([]);
+                    expect(aem.sites.cf.fragments.getReferencedByFragmentId.callCount).to.equal(2);
+                });
+            }
+
+            it('times out a request that ignores abort, evicts it, and retries', async () => {
+                const clock = sandbox.useFakeTimers();
+                const aem = aemResolving([kept]);
+                const load = aem.sites.cf.fragments.getReferencedByFragmentId;
+                load.onFirstCall().returns(new Promise(() => {}));
+                let settled = false;
+                const pending = getReferencingItems(aem, card).catch((error) => {
+                    settled = true;
+                    return error;
+                });
+
+                await clock.tickAsync(29_999);
+                expect(settled).to.equal(false);
+                await clock.tickAsync(1);
+                expect(settled).to.equal(true);
+                expect((await pending).name).to.equal('TimeoutError');
+                expect(load.firstCall.args[1].abortController.signal.aborted).to.equal(true);
+                expect(await getReferencingItems(aem, card)).to.deep.equal([kept]);
+                expect(load.callCount).to.equal(2);
+                expect(clock.countTimers()).to.equal(0);
+            });
+
+            it('does not let an old failure evict a lookup created after a clear', async () => {
+                const { aem, getReferencedByFragmentId } = aemPending();
+                const controller = new AbortController();
+                const first = getReferencingItems(aem, card, { signal: controller.signal }).catch((error) => error);
+                clearReferencesCache();
+                getReferencedByFragmentId.resolves({ items: [kept] });
+                await getReferencingItems(aem, card);
+
+                controller.abort(new Error('closed'));
+                await first;
+                expect(await getReferencingItems(aem, card)).to.deep.equal([kept]);
+                expect(getReferencedByFragmentId.callCount).to.equal(2);
+            });
+
             it('looks up again after clearReferencesCache or once the TTL has passed', async () => {
                 const clock = sandbox.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
                 const aem = aemResolving([kept]);
@@ -587,6 +701,81 @@ describe('references-repository', () => {
                 await getReferencingItems(aem, card);
 
                 expect(getReferencedByFragmentId.callCount).to.equal(3);
+            });
+
+            const writes = [
+                ['raw save / version-page restore', (aem, fragment) => aem.sites.cf.fragments.save(fragment)],
+                ['classic copy', (aem, fragment) => aem.sites.cf.fragments.copy(fragment)],
+                ['copy to folder', (aem, fragment) => aem.sites.cf.fragments.copyToFolder(fragment, '/content/dam/mas/acom')],
+                ['create', (aem, fragment) => aem.sites.cf.fragments.create(fragment)],
+                ['delete', (aem, fragment) => aem.sites.cf.fragments.delete(fragment)],
+                ['force delete / promo delete', (aem, fragment) => aem.sites.cf.fragments.forceDelete(fragment)],
+                ['API version restore', (aem, fragment) => aem.sites.cf.fragments.restoreVersion(fragment.id, 'version')],
+                [
+                    'parent variation update',
+                    (aem, fragment) => aem.updateParentVariations(fragment, '/content/dam/mas/acom/fr_FR/card'),
+                ],
+                ['tag save', (aem, fragment) => aem.saveTags({ ...fragment, newTags: ['mas:promotion/test'] })],
+                ['validated tag save', (aem, fragment) => aem.saveValidTags(fragment.id, ['mas:promotion/test'])],
+            ];
+            for (const [name, write] of writes) {
+                it(`invalidates references at the underlying ${name} boundary`, async () => {
+                    const aem = new AEM('test');
+                    const fragment = {
+                        ...card,
+                        title: 'Card',
+                        parentPath: '/content/dam/mas/acom/en_US',
+                        model: { id: 'model' },
+                        fields: [],
+                        etag: 'etag',
+                    };
+                    sandbox.stub(aem, 'getCsrfToken').resolves('csrf');
+                    sandbox.stub(aem, 'getFragmentWithEtag').resolves(fragment);
+                    sandbox.stub(aem, 'getFragmentByPath').resolves(fragment);
+                    sandbox.stub(aem, 'getFragment').resolves(fragment);
+                    sandbox.stub(aem, 'pollCreatedFragment').resolves(fragment);
+                    sandbox.stub(aem, 'pollUpdatedFragment').resolves(fragment);
+                    sandbox.stub(aem, 'ensureFolderExists').resolves();
+                    sandbox.stub(aem, 'generateUniqueName').resolves({ name: 'copy' });
+                    sandbox.stub(aem, 'wait').resolves();
+                    sandbox.stub(aem.sites.cf.fragments, 'getById').resolves(fragment);
+                    sandbox
+                        .stub(window, 'fetch')
+                        .callsFake(
+                            async (url) =>
+                                new Response(
+                                    url === aem.wcmcommandUrl
+                                        ? `<div id="Message">${card.path}-copy</div>`
+                                        : JSON.stringify(fragment),
+                                    { headers: { Etag: 'etag' } },
+                                ),
+                        );
+                    const getReferencedByFragmentId = sandbox
+                        .stub(aem.sites.cf.fragments, 'getReferencedByFragmentId')
+                        .resolves({ items: [kept] });
+                    await getReferencingItems(aem, card);
+
+                    await write(aem, fragment);
+                    getReferencedByFragmentId.resolves({ items: [] });
+
+                    expect(await getReferencingItems(aem, card)).to.deep.equal([]);
+                });
+            }
+
+            it('invalidates after a committed save even if its follow-up polling fails', async () => {
+                const aem = new AEM('test');
+                sandbox.stub(window, 'fetch').resolves({ ok: true });
+                sandbox.stub(aem, 'pollUpdatedFragment').rejects(new Error('Polling failed'));
+                const getReferencedByFragmentId = sandbox
+                    .stub(aem.sites.cf.fragments, 'getReferencedByFragmentId')
+                    .resolves({ items: [kept] });
+                await getReferencingItems(aem, card);
+
+                const error = await aem.saveFragment({ ...card, fields: [] }, { refetchEtag: false }).catch((e) => e);
+                expect(error.message).to.equal('Polling failed');
+                getReferencedByFragmentId.resolves({ items: [] });
+
+                expect(await getReferencingItems(aem, card)).to.deep.equal([]);
             });
         });
 
